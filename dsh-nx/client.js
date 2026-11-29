@@ -4,9 +4,18 @@
  * Registers one sidebar row and the page it selects. Both talk to the host
  * through the two routes lib/panel.js publishes; nothing here touches the NX
  * bridge directly, and nothing here needs a tool call to stay current.
+ *
+ * The id below MUST be the full package name from package.json, not the bare
+ * `dsh-nx`. The client module system keys its boot graph by package name
+ * (`locatePkgJson` reads package.json's `name` -> `graphRow(packageName, ...)`
+ * -> `row.id`), and `arrive()` looks for a factory registered under that exact
+ * id. A bare id registers under a different key, so arrive() reports
+ * `loaded without registering "<package>"` and the whole factory is skipped:
+ * every sidebar tab and header button silently disappears while the host half
+ * keeps working. tests/test-client-id.mjs guards this.
  */
 window.__ModuleLoader__.load({
-    id: 'dsh-nx',
+    id: '@aaz111/dsh-nx',
     factory(require) {
         const React = require('react');
         const h = React.createElement;
