@@ -29,11 +29,11 @@
 | **变换与阵列** | `nx_transform` `nx_pattern` `nx_expression` | 移动/旋转/镜像，线性/环形阵列，读写参数表达式 |
 | **工程图纸** | `nx_drawing` `nx_pdf` `nx_dimension` `nx_annotate` | 自动投影视图（**只出能标全尺寸的最少数量**：板件 2 个、回转件 2 个）+ 图纸，导出 PDF，原生尺寸标注（读数随模型联动） |
 | **制图补充** | `nx_section_view` `nx_detail_view` `nx_note` | 剖视图（指定剖切线），局部放大图（圆形区域 + 比例），文字注释（自动选中文字体） |
-| **BOM 与批量出图** | `nx_bom_table` `nx_batch_drawings` | 在图纸上画明细表（自绘表格线 + 每格注释），逐件 A3 图纸 + PDF |
+| **BOM 与批量出图** | `nx_bom_table` `nx_batch_drawings` | 在图纸上画明细表（自绘表格线 + 每格注释），逐件 A3 图纸 + PDF；代号/名称可用 `labels` 覆盖 |
 | **格式导出** | `nx_export` | STEP / IGES / STL（等待 NX 异步翻译器完成） |
 | **装配** | `nx_assembly_add/move/fix/mate/list/gap` | 插入组件、定位、约束、最小间隙检查 |
 | **组件操作** | `nx_component_pattern` `nx_component_op` `nx_explode` | 组件阵列、替换/抑制/删除、爆炸图（真实位移，可还原） |
-| **装配清单** | `nx_assembly_bom` `nx_assembly_clearance` | 按零件号汇总 BOM（数量/体积/质量，可导 CSV），逐对间隙矩阵（标记干涉） |
+| **装配清单** | `nx_assembly_bom` `nx_assembly_clearance` | 按零件号汇总 BOM（数量/体积/质量，可导 CSV），逐对间隙矩阵（`touching` 贴合与 `interference` 干涉分开，干涉靠共享体积判定） |
 | **图层与引用集** | `nx_layers` `nx_refset` | 图层状态管理，移动实体到图层；引用集列表/创建/删除 |
 | **有限元** | `nx_fea_spec` `nx_fea_solve` `nx_fea_solid` | NX Nastran 悬臂梁快速校核（SOL 101）；真实几何 FE（体素/铺面网格，力/压力/力矩/重力/离心，静力/模态，挠度 + Von Mises 云图） |
 | **曲面闭环** | `nx_surface_sew` `nx_thicken` `nx_surface_trim_extend` `nx_surface_nside` | 曲面缝合、加厚成实体、修剪延伸、N 边补面 |
@@ -65,6 +65,9 @@
 | 面替换（Replace Face） | 会让 NX 批处理会话挂死 | 用 `nx_sync_region` 删面愈合 |
 | 特征阵列残留 | 阵列后留下 0 体积 sheet body | 导出时用 `bodies` 指定实体索引 |
 | 装配求解器自动移动组件 | NX 批处理仅注册约束不求解 | 用 `nx_assembly_move` 手动定位 |
+| 删除图纸上的注释与尺寸 | `AnnotationManager` 不可迭代、无计数方法，`part.FindObject(tag)` 返回空 | 改图走「新建图页 → 重画 → 删旧页」；明细表按记录的 `DSH_NX_BOM_REGION` 区域删除 |
+| `nx_drawing` 往已有视图的页上画 | 会破坏该页已有视图的比例（实测 0.19 → 0.004） | 现在目标页非空会自动新开一张同尺寸空页；也可先用 `nx_sheet_delete` 删掉旧页 |
+| 明细表列宽上限 | 自适应只在 180 mm 总宽内重分配，不撑大表格 | 条目过长时优先用 `labels` 换成短代号，或传 `columns` 减少列数 |
 | 真正共形网格 | 需 Simcenter 网格器 | 用 `draped` 网格（体积误差 −0.9%，孔壁仍为体素形状） |
 | 粗网格体积偏差 | `elementSize` 默认取最大尺寸/40；20 mm 厚的板取 8 mm 时体积少算 **−4.8%**（实测 169674.7 vs 178174.4 mm³） | 厚度方向至少铺 3 层单元，即 `elementSize ≤ 板厚/3`，再逐步加密看结果收敛 |
 | Nastran 默认内存 14 GB | 桌面机不足 | 已改用 `mem=2000mb` |
@@ -179,7 +182,28 @@ nx_assembly_add → nx_assembly_move → nx_assembly_bom → nx_batch_drawings
 nx_fea_solid（mesh=draped, loads=pressure+force）→ 查看云图
 ```
 
-### 2.6 尺寸标注 `nx_dimension`
+### 2.6 保存 `nx_save` 的返回值
+
+`nx_save` 会回读磁盘上的文件，`saved` 不再只是"调用了 Save"：
+
+| 字段 | 含义 |
+|---|---|
+| `saved` | 文件确实存在。不在盘上会**直接报错**，不会返回成功 |
+| `bytes` / `modified` | 保存后文件的实际大小与修改时间 |
+| `dirty` | `part.IsModified()` 的结果；取不到时为 `null` |
+| `warning` | 大小与时间戳都没变时出现：若这次确实改过模型，说明写入可能没落盘 |
+
+保存路径与当前零件的路径相同时走 `Save`，不同时走 `SaveAs`。`SaveAs` 本身不覆盖已有文件，所以 `overwrite: true` 会先删除目标文件再保存。
+
+工具输出是**一行**（多行会被工具结果层截成首行，正好丢掉这些证据）：
+
+```
+saved E:\...\vt.prt  (61392 B  ·  2026-12-07 21:11:16)  ·  part vt
+```
+
+有 `warning` 时同一行带 `⚠`。看到 `bytes` 和 `modified` 就是真写盘了；只看到路径没有括号内容，说明 worker 是旧版。
+
+### 2.7 尺寸标注 `nx_dimension`
 
 在已有图纸上打**原生**尺寸：读数是 NX 真实测量值，改模型后跟着变。
 如果只需要制图功能可前往https://github.com/aaz111/nx-draft
@@ -209,6 +233,24 @@ nx_dimension step=12 textSize=3.5             # 尺寸线间距 / 文字高度
 - **装配体可用**：内部走 `assembly_bodies()` 遍历组件实体，装配图能像零件图一样标注
 
 返回值里 `skipped` 会列出没能放下的尺寸及原因，不会静默丢尺寸。
+
+### 2.8 明细表 `nx_bom_table`
+
+在图纸上画 GB 明细栏（自绘表格线 + 每格一个 drafting note）。代号与名称默认取零件文件名和组件名，可用 `labels` 覆盖：
+
+```
+nx_bom_table                                  # A3 图页，默认六列
+nx_bom_table size=A2 rows=19                  # 换图纸尺寸
+nx_bom_table labels={"bracket.prt":"SKSJ-Ⅱ-4-03","BRACKET":"支架"}
+nx_bom_table columns="no,part,name,qty,material,note,unit,total"
+nx_bom_table fixedColumns=true                # 沿用默认列宽，不做自适应
+```
+
+`labels` 的键按顺序匹配：先比零件文件名（含扩展名 → 不含扩展名），再比组件名。零件自带 `PART_NO` 属性时，无覆盖就用它替代文件名。
+
+**列宽自适应**：画表前按各列最长内容重算宽度，在固定 180 mm 总宽内重新分配。代号/名称列会被撑宽，序号/数量等数值列按比例让出空间但不低于 12 mm。实测 26 字符的 `40a230_bearing_housing.prt` 会把代号列从 30 mm 撑到 57.9 mm，字号 2.8 完整显示。传 `fixedColumns: true` 可关闭。
+
+**重复调用会替换而非叠加**：上次表格占用的区域记在零件的 `DSH_NX_BOM_REGION` 用户属性里，重画前先删掉区域内的曲线与注释。但图纸注释删不掉这件事有前提——只能删自己按区域记录过的那些，见「已知限制」。
 
 ---
 

@@ -1308,6 +1308,56 @@ def main():
                 best = (dot, tuple(principal))
         return best[1]
 
+    def rescale_undersized_views(part, sheet, views, paper, pinned=False):
+        """Pull views back up when they ended up using almost none of the sheet.
+
+        NX's own auto-scale is not trustworthy on a big assembly: a 2076 mm machine came out
+        at 0.006, filling 1.1 % of an A0. The explicit layout has its own way of going wrong —
+        it walks a factor ladder against whatever ratio the views already carry, so a view
+        that arrives at 0.04 can only be multiplied down. This runs once AFTER whichever
+        layout was used, so both paths get the same guard.
+        """
+        if pinned or not views or sheet is None or paper is None:
+            return None
+        try:
+            got = true_scale(views[0])
+            boxes = view_boxes(views)
+            live = [box for box in boxes.values() if box]
+            if not got or got <= 0 or not live:
+                return None
+            # The share has to be the AREA the views themselves take, not the box that
+            # encloses all of them. Two views 110 mm and 39 mm wide sitting 300 mm apart
+            # span 478 mm: the enclosing box reads 40 % of an A0 while the ink covers 0.4 %,
+            # so a guard built on the box never fires on exactly the drawings it aims at.
+            # `layout_views_with_rules` already reports single-view area, so this matches it.
+            sheet_area = max(paper[0] * paper[1], 1.0)
+            view_area = sum((box[2] - box[0]) * (box[3] - box[1]) for box in live)
+            share = view_area / sheet_area
+            if not (0 < share < 0.15):
+                return None
+            # Scaling by k multiplies area by k^2, so reaching a target share is a square
+            # root, not a linear factor: 0.4 % needs ~10x to reach 40 %, well past the 30x
+            # cap the linear form stopped at. LAYOUT_MIN_AREA is 0.0 by design ("take the
+            # largest scale that fits"), so the guard carries its own target.
+            want = 0.40
+            factor = math.sqrt(want / share) if share > 0 else 1.0
+            target = got * min(factor, 400.0)
+            better = next((step for step in SCALE_LADDER if step <= target), SCALE_LADDER[-1])
+            if better <= got:
+                return None
+            out("views cover only %.2f%% of the sheet at scale %.4g (area, not bounding box), "
+                "rescaling to %.4g" % (share * 100.0, got, better))
+            for view in views:
+                try:
+                    uf_session().Draw.SetViewScale(view.Tag, float(better))
+                except Exception as error:
+                    out("rescaling", fix_text(view.Name), "failed:", repr(error))
+                    return None
+            return {"from": got, "to": better, "shareBefore": round(share, 4)}
+        except Exception as error:
+            out("scale guard skipped:", repr(error))
+            return None
+
     def cmd_drawing(args):
         part = display_part()
         # Assemblies open lightweight: without loading them the fallback layout has no bounding
@@ -1344,7 +1394,26 @@ def main():
 
         empty_sheet = None
         sheet = None
-        if reuse:
+        # A named sheet is a instruction, not a suggestion: an existing page with that exact
+        # name wins over both the reuse rule and the naming of a new page. Before this, the
+        # only use of sheetName was naming a freshly inserted sheet, so asking for an
+        # existing page silently drew into a different one.
+        wanted_name = args.get("sheetName")
+        if wanted_name:
+            for existing in list(part.DraftingDrawingSheets):
+                if fix_text(existing.Name).lower() == str(wanted_name).lower():
+                    sheet = existing
+                    try:
+                        populated = [v for v in existing.GetDraftingViews()
+                                     if (view_summary(v)["visible"] or 0) > 0]
+                    except Exception:
+                        populated = []
+                    out("drawing into the named sheet:", fix_text(existing.Name),
+                        len(populated), "view(s)")
+                    break
+            else:
+                out("sheet %r does not exist yet, it will be created" % str(wanted_name))
+        if reuse and sheet is None:
             paper = SHEET_SIZES.get(size)
             for existing in list(part.DraftingDrawingSheets):
                 try:
@@ -1438,6 +1507,34 @@ def main():
             plan_ok = bool(created)
             out("refresh: keeping", len(created), "existing view(s)")
         if layout == "wizard":
+            # The wizard draws into whatever sheet NX considers current, not into `sheet`:
+            # with sheetName="Sheet 9" it still put four views on Sheet 3 — and then scaled the
+            # four views already sitting there from 0.19 down to 0.0417. A destructive write
+            # dressed up as "give me a drawing". So the sheet it will actually touch is made
+            # current first, and the wizard is only used when that sheet is empty; an occupied
+            # sheet is never handed to it.
+            wizard_ok = sheet is not None
+            if wizard_ok:
+                try:
+                    existing_views = [v for v in sheet.GetDraftingViews()
+                                      if (view_summary(v)["visible"] or 0) > 0]
+                except Exception:
+                    existing_views = []
+                if existing_views:
+                    out("wizard: %s already carries %d view(s), falling back to the explicit "
+                        "layout instead of rescaling them"
+                        % (fix_text(sheet.Name), len(existing_views)))
+                    wizard_ok = False
+                else:
+                    try:
+                        sheet.ActivateForSketching()
+                    except Exception as error:
+                        out("wizard: could not make %s current (%r), falling back"
+                            % (fix_text(sheet.Name), error))
+                        wizard_ok = False
+            if not wizard_ok:
+                layout = "fitted"
+        if layout == "wizard":
             wiz = part.DraftingViews.CreateViewCreationWizardBuilder()
             # The drawing layout part must be named explicitly, otherwise Commit
             # raises "Drawing part file and drawing layout part file differ."
@@ -1463,6 +1560,63 @@ def main():
             except Exception:
                 created = []
         if not created or not plan_ok:
+            # The wizard guard above only stops the wizard. When its Commit() refuses, control
+            # lands here and this path calls CreateBaseView straight onto `sheet` — onto a page
+            # that may already carry views. That is how Sheet 3's four views went from 0.19 to
+            # 0.004: the explicit layout rescales whatever it finds. So the page is checked
+            # again here, and an occupied one is left alone: a new sheet is made for the
+            # requested size instead of drawing over the existing drawing.
+            occupied = 0
+            if sheet is not None:
+                try:
+                    occupied = len([v for v in sheet.GetDraftingViews()
+                                    if (view_summary(v)["visible"] or 0) > 0])
+                except Exception:
+                    occupied = 0
+            if occupied:
+                out("%s already carries %d view(s); opening a fresh %s sheet instead "
+                    "of drawing over them"
+                    % (fix_text(sheet.Name), occupied, size))
+                empty_sheet = None
+                sheet = None
+                try:
+                    want_size = SHEET_SIZES.get(size)
+                    part.DrawingSheets.SheetTemplates.Create(os.path.join(
+                        s.GetEnvironmentVariableValue("UGII_BASE_DIR"),
+                        "DRAFTING", "templates", "Drawing-%s-Size-template.prt" % size))
+                    fresh = []
+                    for sh in list(part.DraftingDrawingSheets):
+                        if want_size is not None:
+                            try:
+                                if (abs(float(sh.Length) - want_size[0]) >= 1.0
+                                        or abs(float(sh.Height) - want_size[1]) >= 1.0):
+                                    continue
+                            except Exception:
+                                pass
+                        if [v for v in sh.GetDraftingViews()
+                                if (view_summary(v)["visible"] or 0) > 0]:
+                            continue
+                        fresh.append(sh)
+                    if fresh:
+                        sheet = fresh[-1]
+                        out("new sheet:", fix_text(sheet.Name))
+                except Exception as error:
+                    out("could not open a fresh sheet:", repr(error))
+                if sheet is None:
+                    try:
+                        sheet = part.DraftingDrawingSheets.InsertSheet(
+                            "SH_%s" % size, getattr(NX.Drawings.DrawingSheetStandardSheetSize, size),
+                            1.0, 1.0,
+                            NX.Drawings.DrawingSheetProjectionAngleType.FirstAngle)
+                        out("inserted sheet:", fix_text(sheet.Name))
+                    except Exception as error:
+                        raise RuntimeError(
+                            "the requested sheet %s already has %d view(s) and no fresh %s "
+                            "sheet could be created (%r). Delete that sheet (nx_sheet_delete) "
+                            "or pass a size whose page is empty."
+                            % (size, occupied, size, error))
+                created = []
+                plan_ok = False
             # Explicit fallback: one base view per orientation, laid out in first-angle order.
             # The view scale has to be derived from the part, otherwise a 500 mm fixture is drawn
             # at 1:1 and runs off an A3 sheet (the panel's "print PDF" then hands back a page that
@@ -1686,6 +1840,20 @@ def main():
             except Exception as e:
                 notes.append("layout: %r" % (e,))
                 out("auto layout skipped:", repr(e))
+
+        # Whichever layout ran, the result is checked once more: a view that still uses almost
+        # none of the sheet gets pulled up (the guard lives outside the layout so both the
+        # wizard and the explicit path come through it).
+        if created and layout_mode not in ("none", "keep"):
+            guard = rescale_undersized_views(part, sheet, created, SHEET_SIZES.get(size),
+                                             pinned=view_ratio is not None)
+            if guard:
+                notes.append("scale: %.4g -> %.4g (views covered %.1f %% before)"
+                             % (guard["from"], guard["to"], guard["shareBefore"] * 100.0))
+                try:
+                    created = views_on_sheet(part, sheet)
+                except Exception:
+                    pass
 
         # ---- the sheet must not print the model's datums.
         #
@@ -2606,6 +2774,29 @@ def main():
                     "gap": round(gap, 2), "note": "no view borders were readable"}
 
         base = {view.Name: (true_scale(view) or 1.0) for view, _ in live}
+
+        # The ladder multiplies the ratio each view ALREADY has, so a view that came in at a
+        # tiny scale can only be made tinier: a 2076 mm assembly handed over at 0.0417 ended up
+        # at 0.0054 (0.2 % of an A0) because every rung scaled the small number down further.
+        # When the incoming ratio is far below 1:1 the views were not fitted to the sheet at
+        # all, so the ladder is anchored on the model size instead of on that stale ratio:
+        # base is normalised to 1.0 and the box widths are divided by the same amount, which
+        # leaves the real geometry size untouched.
+        lowest = min(base.values()) if base else 1.0
+        anchor = 1.0
+        if lowest > 0 and lowest < 0.1:
+            anchor = lowest
+            for name in list(base):
+                base[name] = base[name] / anchor
+            boxes = {name: (box[0] / anchor, box[1] / anchor,
+                            box[2] / anchor, box[3] / anchor) if box else box
+                     for name, box in boxes.items()}
+            live = [(view, boxes[view.Name]) for view, _ in live if boxes.get(view.Name)]
+            if not live:
+                return {"placed": {}, "areaRatio": 0.0, "target": want, "met": False,
+                        "gap": round(gap, 2), "note": "no view borders were readable"}
+            out("layout: incoming scale %.4g is below 1:10, anchoring the ladder on the model"
+                % lowest)
         sizes = {view.Name: (box[2] - box[0], box[3] - box[1]) for view, box in live}
 
         # ---- a ceiling on the scale, so the drawing stays readable.
@@ -3656,6 +3847,14 @@ def main():
         feature = builder.CommitFeature()
         return feature_out(part, feature, {"thickness": thickness, "openFaces": opened})
 
+    def saved_file_state(target):
+        """(size, mtime) of a file, or None when it is not there yet."""
+        try:
+            stat = os.stat(target)
+            return (int(stat.st_size), float(stat.st_mtime))
+        except OSError:
+            return None
+
     def cmd_save(args):
         part = display_part()
         path = args.get("path")
@@ -3663,18 +3862,58 @@ def main():
             path = os.path.abspath(path)
             current = fix_text(part.FullPath)
             if os.path.normcase(path) == os.path.normcase(current):
+                target = current
+                before = saved_file_state(target)
                 part.Save(NX.BasePartSaveComponents.FalseValue, NX.BasePartCloseAfterSave.FalseValue)
             else:
                 parent = os.path.dirname(path)
                 if parent and not os.path.isdir(parent):
                     os.makedirs(parent)
-                if os.path.exists(path) and not args.get("overwrite"):
-                    raise RuntimeError("file exists: %s" % path)
+                # SaveAs itself will not overwrite: overwrite has to remove the target first.
+                # Checking the flag and then calling SaveAs anyway is what made
+                # "file exists" come back even with overwrite: true.
+                if os.path.exists(path):
+                    if not args.get("overwrite"):
+                        raise RuntimeError("file exists: %s (pass overwrite: true)" % path)
+                    try:
+                        os.remove(path)
+                    except OSError as failure:
+                        raise RuntimeError("cannot replace %s: %s" % (path, failure))
+                target = path
+                before = None
                 part.SaveAs(path)
         else:
+            target = fix_text(part.FullPath)
+            before = saved_file_state(target)
             part.Save(NX.BasePartSaveComponents.FalseValue, NX.BasePartCloseAfterSave.FalseValue)
         info = part_info(part)
-        info["saved"] = True
+        # part.Save() can return without writing anything — after a run of sheet and
+        # annotation edits it has been seen to leave the old file on disk while reporting
+        # success, which then made the caller report a state that did not exist. The file
+        # is the only evidence that counts.
+        after = saved_file_state(target)
+        info["saved"] = after is not None
+        info["path"] = target
+        if after is not None:
+            info["bytes"] = after[0]
+            info["modified"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(after[1]))
+        if not info["saved"]:
+            raise RuntimeError("save reported success but %s does not exist on disk" % target)
+        # Only a part that has been modified since its last save is expected to move the
+        # file, and NX does not rewrite an unmodified part. `IsModified` is not part of the
+        # API surface this worker has verified, so an unchanged timestamp on its own is
+        # reported as a warning rather than thrown: the hard failures stay the ones that are
+        # certain (file missing).
+        info["dirty"] = None
+        try:
+            info["dirty"] = bool(part.IsModified())
+        except Exception:
+            pass
+        if before is not None and after == before:
+            info["warning"] = ("file size and timestamp did not change (%d bytes, %s); "
+                               "if this part was modified the save may not have reached the disk"
+                               % (after[0],
+                                  time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(after[1]))))
         return info
 
     def cmd_polygon(args):
@@ -7230,6 +7469,64 @@ def main():
                 best = value
         return best
 
+    def pair_overlap_volume(first, second):
+        """Volume the two components share, or None when it cannot be decided.
+
+        A mating face gives a minimum distance of exactly 0, which is indistinguishable from
+        a real interference in a distance table — a 351-pair check reported every pair at
+        0 mm and told the caller nothing. Overlap is decided by the shared volume instead:
+        copies of two bodies are intersected in the active part and the result measured, so
+        the assembly itself is never touched.
+        """
+        try:
+            own = [first.FindOccurrence(body) for body in list(fully_loaded(first).Bodies)]
+            other = [second.FindOccurrence(body) for body in list(fully_loaded(second).Bodies)]
+        except Exception:
+            return None
+        own = [item for item in own if item is not None]
+        other = [item for item in other if item is not None]
+        if not own or not other:
+            return None
+        host = display_part()
+        best = None
+        for occurrence in own:
+            for tool_occurrence in other:
+                target = None
+                tool = None
+                try:
+                    target = occurrence.Copy()
+                    tool = tool_occurrence.Copy()
+                except Exception:
+                    for body in (target, tool):
+                        try:
+                            if body is not None:
+                                body.Delete()
+                        except Exception:
+                            pass
+                    continue
+                try:
+                    builder = host.Features.CreateBooleanBuilder(NX.Features.BooleanFeature.Null)
+                    builder.Operation = NX.Features.FeatureBooleanType.Intersect
+                    builder.Target = target
+                    builder.Tool = tool
+                    builder.Commit()
+                    props = s.Measurement.GetBodyProperties([target], 0.999, False)
+                    shared = float(props[0][1])
+                    if best is None or shared > best:
+                        best = shared
+                except Exception:
+                    pass
+                finally:
+                    for body in (tool, target):
+                        try:
+                            if body is not None:
+                                body.Delete()
+                        except Exception:
+                            pass
+                if best is not None and best > 1.0:
+                    return round(best, 3)
+        return round(best, 3) if best is not None else None
+
     def cmd_assembly_clearance(args):
         """Gap matrix over component pairs: NX has no interference API, so distances are measured."""
         part, assembly, _ = assembly_parts()
@@ -7257,6 +7554,20 @@ def main():
                     if limit is not None and value > limit:
                         continue
                     row["distance"] = round(value, 5)
+                    # Distance 0 is ambiguous: a mating face and a real overlap both give it.
+                    # Ask the shared volume, so "touching" and "interfering" stop printing the
+                    # same number.
+                    if abs(value) < 1e-6:
+                        shared = pair_overlap_volume(first, second)
+                        if shared is None:
+                            row["relation"] = "touching"
+                        elif shared > 1.0:
+                            row["relation"] = "interference"
+                            row["overlapVolume"] = shared
+                        else:
+                            row["relation"] = "touching"
+                    else:
+                        row["relation"] = "clearance"
                 pairs.append(row)
         ordered = sorted(pairs, key=lambda row: (row.get("distance") is None, row.get("distance", 0.0)))
         distances = [row["distance"] for row in ordered if "distance" in row]
@@ -7268,7 +7579,11 @@ def main():
             "threshold": limit,
             "pairs": ordered,
             "minimum": min(distances) if distances else None,
-            "interference": [row for row in ordered if row.get("distance", 1.0e9) < tolerance],
+            "interference": [row for row in ordered
+                             if row.get("relation") == "interference"
+                             or (row.get("relation") is None
+                                 and row.get("distance", 1.0e9) < tolerance)],
+            "touching": [row for row in ordered if row.get("relation") == "touching"],
         }
 
     def cmd_assembly_bom(args):
@@ -7625,6 +7940,51 @@ def main():
         header_height = row_height + 1.5
         total_height = row_height + 1.0
         columns = bom_columns(args.get("columns"), args.get("language"))
+
+        # A 26-character file name cannot be drawn in a 30 mm column at any legible size:
+        # 40a230_bearing_housing.prt needs ~35 mm even at the 2.0 mm floor. Widening only
+        # that column would push the table past the 180 mm title block, so the width is
+        # redistributed instead: every column first reports what its longest entry needs at
+        # the default text size, and the surplus or shortfall is shared out. Columns whose
+        # content is short (序号, 数量) give their room to the identity columns.
+        def measure_cell(value, text_size):
+            return text_width_mm(str(value), text_size)
+
+        if not args.get("fixedColumns"):
+            want = {key: width for key, _, width in columns}
+            # what each column would need to show its longest entry at the default size
+            for index, row in enumerate(groups):
+                cells = {"no": str(index + 1),
+                         "part": str(row.get("partNo") or "") or os.path.basename(
+                             str(row.get("file") or "")) or "-",
+                         "name": str(row.get("name") or ""),
+                         "qty": str(int(row.get("quantity") or 0)),
+                         "material": str(row.get("material") or ""),
+                         "note": str(row.get("note") or "")}
+                for key, _label, default in columns:
+                    if key not in cells:
+                        continue
+                    need = measure_cell(cells[key], text_size) * 1.10
+                    if need > want.get(key, default):
+                        want[key] = need
+            total_w = sum(width for _, _, width in columns)
+            need_total = sum(want.get(key, width) for key, _, width in columns)
+            if need_total > total_w:
+                # Shrink everything that is not an identity column, proportionally, but never
+                # below the 12 mm that 序号 / 数量 need to stay readable.
+                over = need_total - total_w
+                donors = [key for key, _, _ in columns
+                          if key not in ("part", "name") and want.get(key, 0) > 12.0]
+                capacity = sum(want[key] - 12.0 for key in donors)
+                if capacity > 0:
+                    take = min(over, capacity)
+                    for key in donors:
+                        share = (want[key] - 12.0) / capacity
+                        want[key] = max(12.0, want[key] - take * share)
+            columns = [(key, label, round(want.get(key, width), 1))
+                       for key, label, width in columns]
+            out("bom_table: column widths %s"
+                % ", ".join("%s=%.1f" % (key, width) for key, _, width in columns))
         table_width = sum(width for _, _, width in columns)
         # Default position: right-aligned with the title block and hugging its top edge, so the
         # table sits directly above the title block instead of floating at the sheet corner.
@@ -7691,11 +8051,15 @@ def main():
             # The CJK stroke font draws digits wider than text_width_mm assumes, so keep a
             # safety band and shrink the lettering until the label fits its own cell - a
             # 1.3951 in a 18 mm column used to run across the next column line.
+            # The band was 8%, which still turned 130ST-M09620LFB into 130ST-M09620LF.. on a
+            # part number that only just fitted: 3% is enough to keep the letters apart and
+            # lets the full string through.
             margin = min(6.0, max(2.5, cell_width * 0.09))
-            avail = max(4.0, (cell_width - margin) * 0.92)
+            avail = max(4.0, (cell_width - margin) * 0.97)
             size = text_size
             label = str(text)
-            while size > 2.0 and text_width_mm(label, size) > avail:
+            floor = 2.0 if text_size <= 3.0 else text_size * 0.66
+            while size > floor and text_width_mm(label, size) > avail:
                 size = round(size - 0.2, 2)
             label = fit_text(label, avail, size)
             # A drafting note hangs BELOW its origin point, so centring a line in a
@@ -7717,6 +8081,21 @@ def main():
         total_mass = 0.0
         total_quantity = 0
         total_volume = 0.0
+        # 代号列放文件名，名称列放中文名；两者相同时也照填（GB 明细栏两列都要有内容）
+        # The two identity columns had no override: 代号 was always the .prt file name and
+        # 名称 always the component name, so a real drawing number or a Chinese part name had
+        # nowhere to go. `labels` maps either key to a replacement, checked by part file name
+        # first, then by the component name it currently shows.
+        overrides = args.get("labels") or {}
+        if not isinstance(overrides, dict):
+            raise RuntimeError("labels must be an object, e.g. {\"<文件名>\": \"<代号>\"}")
+
+        def override_for(row, keys):
+            for key in keys:
+                if key and key in overrides:
+                    return str(overrides[key])
+            return None
+
         for index, row in enumerate(groups):
             bottom = y0 + total_height + index * row_height
             number = index + 1
@@ -7729,10 +8108,19 @@ def main():
             total_volume += volume
             unit = mass / quantity if quantity else 0.0
             label = str(row.get("name") or "")
-            # 代号列放文件名，名称列放中文名；两者相同时也照填（GB 明细栏两列都要有内容）
             mark = "*" if row.get("massEstimated") else ""
             part_file = os.path.basename(str(row.get("file") or "")) or leaf
-            cells_by_id = {"no": str(number), "part": part_file, "name": label,
+            # A part carrying PART_NO / PART_NAME attributes fills the columns by itself; an
+            # explicit `labels` entry wins over both the attribute and the file name.
+            no_key = [part_file, leaf, part_file.split(".")[0]]
+            name_key = [label] + no_key
+            part_no = override_for(row, no_key)
+            if part_no is None:
+                part_no = str(row.get("partNo") or "") or part_file
+            part_name = override_for(row, name_key)
+            if part_name is None:
+                part_name = label
+            cells_by_id = {"no": str(number), "part": part_no, "name": part_name,
                            "qty": str(quantity),
                            "material": str(row.get("material") or ""),
                            "unit": "%.4f%s" % (unit, mark),

@@ -314,10 +314,22 @@ export function createNxTools(bridge) {
     },
     timeoutMs: 300_000,
     run: (args) => call('save', { path: args.path, overwrite: Boolean(args.overwrite) }, 260_000),
-    render: (_args, value) => text(
-      `saved ${value.fullPath ?? ''}`,
-      value.leaf ? `part ${value.leaf}` : '',
-    ),
+    render: (_args, value) => {
+      // The worker reads the file back after saving, so size and timestamp are the only
+      // evidence that the write reached the disk. These have to ride on the FIRST line: a
+      // multi-line render has been observed to come through the tool-result layer as just
+      // its opening line, which silently dropped exactly the fields this check exists for.
+      const facts = [
+        typeof value.bytes === 'number' ? `${value.bytes} B` : '',
+        value.modified ? value.modified : '',
+        value.dirty === false ? 'unmodified' : '',
+      ].filter(Boolean);
+      const head = `saved ${value.path ?? value.fullPath ?? ''}` +
+        (facts.length ? `  (${facts.join('  ·  ')})` : '');
+      const alert = value.warning ? `  ⚠ ${value.warning}` : '';
+      const tail = value.leaf ? `  ·  part ${value.leaf}` : '';
+      return text(head + alert + tail);
+    },
   }));
 
   // ---------------------------------------------------------------- modelling
@@ -1964,10 +1976,21 @@ export function createNxTools(bridge) {
       rowHeight: { type: 'number', description: 'body row height in mm (default 7)' },
       textSize: { type: 'number', description: 'text height in mm (default 3)' },
       caption: { type: 'string', description: 'line above the table (default: assembly, item count)' },
+      labels: {
+        type: 'object',
+        description: 'override the 代号/名称 columns, e.g. {"bracket.prt": "SKSJ-Ⅱ-4-03", "BRACKET": "支架"}; keys match the part file name first, then the component name',
+        // A bare `type: 'object'` with neither `properties` nor `additionalProperties` is
+        // rejected by the DSH parameter validator, so the worker received {} and every
+        // label fell back to the file name. This schema subset only accepts a BOOLEAN
+        // additionalProperties ("must be a boolean" in types/json-schema.js), so the map is
+        // declared open rather than typed per key.
+        additionalProperties: true,
+      },
       includeSuppressed: { type: 'boolean', description: 'also list suppressed components (default false)' },
       fast: { type: 'boolean', description: 'skip mass columns (names and quantities only)' },
       csv: { type: 'string', description: 'also write the same rollup as a UTF-8 CSV' },
       drawing: { type: 'boolean', description: 'false refuses to create a sheet automatically' },
+      fixedColumns: { type: 'boolean', description: 'keep the default column widths instead of widening 代号/名称 to fit long entries (default false = auto-fit within the 180 mm table)' },
     },
     timeoutMs: 300_000,
     run: (args) => call('bom_table', {
@@ -1978,10 +2001,12 @@ export function createNxTools(bridge) {
       rowHeight: args.rowHeight,
       textSize: args.textSize,
       caption: args.caption,
+      labels: args.labels,
       includeSuppressed: args.includeSuppressed === true,
       fast: args.fast === true,
       csv: args.csv,
       drawing: args.drawing,
+      fixedColumns: args.fixedColumns === true,
     }, 260_000),
     render: (_args, value) => text(
       `bom table on ${value.sheet ?? '?'}: ${value.rows} line(s), ${value.quantity} part(s)` +
