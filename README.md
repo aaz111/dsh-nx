@@ -69,15 +69,6 @@
 | 粗网格体积偏差 | `elementSize` 默认取最大尺寸/40；20 mm 厚的板取 8 mm 时体积少算 **−4.8%**（实测 169674.7 vs 178174.4 mm³） | 厚度方向至少铺 3 层单元，即 `elementSize ≤ 板厚/3`，再逐步加密看结果收敛 |
 | Nastran 默认内存 14 GB | 桌面机不足 | 已改用 `mem=2000mb` |
 
-截图展示：
-<img width="452" height="316" alt="image" src="https://github.com/user-attachments/assets/655cc60f-f310-4f09-995a-663c939b5310" />
-<img width="671" height="363" alt="image" src="https://github.com/user-attachments/assets/4566a7c7-e2eb-4d96-bbcc-a4b77a86bb26" />
-
-
-<img width="288" height="302" alt="image" src="https://github.com/user-attachments/assets/6c36851b-db2b-464f-803e-d946a3fd3153" />
-<img width="299" height="267" alt="image" src="https://github.com/user-attachments/assets/129b7654-8a0a-4c68-9a7b-c475eff26a83" />
-
-
 
 
 ---
@@ -232,7 +223,7 @@ nx_dimension step=12 textSize=3.5             # 尺寸线间距 / 文字高度
 
 ## 四、免责声明
 
-**AI生成警告！！！！！**不能保证完全准确，任何功能都是，所有输出均要人工复核才能下一步。
+**AI生成警告！！！！！不能保证完全准确，任何功能都是，所有输出均要人工复核才能下一步。**
 
 1. **本插件是第三方工具**，非 Siemens 官方产品。NXOpen API 的行为可能随 NX 版本更新而变化，本插件仅在 **NX 2512** 上测试通过，其他版本未经验证。
 
