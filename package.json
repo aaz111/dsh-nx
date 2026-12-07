@@ -1,6 +1,6 @@
 {
   "name": "@aaz111/dsh-nx",
-  "version": "1.0.10",
+  "version": "1.1.4",
   "description": "Siemens NX tools for dsh: solid modelling, drafting and PDF, STEP/IGES/STL export, assemblies, NX Nastran linear statics, plus a sidebar control panel",
   "type": "module",
   "main": "./dsh-nx/lib/index.js",
