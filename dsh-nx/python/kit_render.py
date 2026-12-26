@@ -225,9 +225,8 @@ def _attach_threads(features, threads, summary=None):
         _matched = False
         if (not _ext) or _unk:
             cands = []
+            _dup_in = False
             for g in holes:
-                if g.get("thread"):
-                    continue
                 ds = [float(g.get("diameter") or 0.0)]
                 cb = g.get("counterbore") or {}
                 if cb:
@@ -237,8 +236,16 @@ def _attach_threads(features, threads, summary=None):
                         ds.append(float(sg.get("d")))
                     except Exception:
                         pass
-                if any(abs(major - d) <= 0.6 for d in ds if d > 0.0):
-                    cands.append(g)
+                if not any(abs(major - d) <= 0.6 for d in ds if d > 0.0):
+                    continue
+                if g.get("thread"):
+                    _dup_in = True          # 同规格的内螺纹孔组已经挂过 thread
+                    continue
+                cands.append(g)
+            if not cands and _dup_in:
+                # 同规格内螺纹已存在 → 这条“外螺纹”只是它的重复记录（NX 类型未知的记录）：
+                # 不能拿内孔圆柱当外螺纹大径（阀体 M10×1.5 假外螺纹，与内螺纹同段重叠）
+                _matched = True
             if cands:
                 g = cands[0]
                 if len(cands) > 1:
@@ -881,7 +888,8 @@ def _project_shape_hlr_poly(shape, eye_dir, x_right_dir, summary=None, srp=None,
             "counts": {k: len(v) for k, v in layers.items()}}
 
 
-def _simplify_section_threads(layers, hatch_loops, features, view_axis, tgt, cut_origin):
+def _simplify_section_threads(layers, hatch_loops, features, view_axis, tgt, cut_origin,
+                              hatch_full=False, cylinders=None):
     """剖视（全剖）螺纹简化画法（GB/T 4459.1）—— 在剖切面内的螺纹：
     - 清掉真实螺纹螺旋面产生的线；
     - 按 NX Thread 特征数据（大径/小径/长度/内外）重画牙顶粗线、牙底细线、终止线；
@@ -1009,7 +1017,10 @@ def _simplify_section_threads(layers, hatch_loops, features, view_axis, tgt, cut
                 pass
         tit.append({"axis": ha, "ext": True, "maj": maj, "min": mn,
                     "a0": a0, "a1": a1, "pos": p0})
-    # ---- 逐项清理 + 重画 ----
+    # ---- 先统一清理原始图元（所有螺纹区一起裁剪），再统一重画 ----
+    # 必须先全部清完再画：逐项「清+画」时后一项的清理矩形会把前一项刚重画的简化线裁掉
+    # （阀体：内螺纹 M10 与外螺纹 M10/M16 同段，内螺纹线被后续外螺纹的清理矩形覆盖 → 特征被掩盖）
+    _plans = []
     for it in tit:
         ha = it["axis"]
         bxv = [x for x in inpl if x != ha]
@@ -1021,7 +1032,7 @@ def _simplify_section_threads(layers, hatch_loops, features, view_axis, tgt, cut
         half = 0.5 * maj + 0.6
         cb = it["pos"][bx]
 
-        def _hp2(av, bv, _ha=ha, _bx=bx, _cb=cb):
+        def _hp2(av, bv, _ha=ha, _bx=bx):
             p = [0.0, 0.0, 0.0]
             p[_ha] = av
             p[_bx] = bv
@@ -1033,15 +1044,119 @@ def _simplify_section_threads(layers, hatch_loops, features, view_axis, tgt, cut
         ru = [q[0] for q in cc]
         rv = [q[1] for q in cc]
         r = (min(ru), min(rv), max(ru), max(rv))
-
-        def _inb(q, _r=r, m=0.3):
-            return _r[0] - m <= q[0] <= _r[2] + m and _r[1] - m <= q[1] <= _r[3] + m
-
+        _plans.append((it, _hp2, a0, a1, cb, r))
+    if hatch_full:
+        # hatch 环已是完整体（平面求交环）：内螺纹段的孔边界是螺旋锯齿 → 压平到牙顶（小径）
+        for _itp, _hpp, _a0p, _a1p, _cbp, _rp in _plans:
+            if _itp["ext"]:
+                continue
+            _axu = (_itp["axis"] == u_ax)
+            _mnh = 0.5 * _itp["min"]
+            _band = 0.5 * _itp["maj"] + 1.0
+            _lo, _hi = sorted((_a0p, _a1p))
+            for _li, _lp in enumerate(h_loops):
+                _nlp = []
+                for _pt in _lp:
+                    _xc = _pt[0] if _axu else _pt[1]
+                    _yc = _pt[1] if _axu else _pt[0]
+                    _dy = abs(_yc - _cbp)
+                    if _lo - 0.05 <= _xc <= _hi + 0.05 and _mnh - 0.3 <= _dy <= _band:
+                        _yc = _cbp + (1.0 if _yc >= _cbp else -1.0) * _mnh
+                        _pt = (_pt[0], _yc) if _axu else (_yc, _pt[1])
+                    _nlp.append(_pt)
+                h_loops[_li] = _nlp
+    # ---- hatch 环缺段补齐：kit 的 hatch_loops 只取平面截面面，剖切面过螺纹/回转轴时可能缺一段
+    #      （阀体：右半 20.5..34 缺失）→ 按圆柱面的轴向分段补矩形环（与螺纹简化后的牙顶对齐）----
+    _gap_ranges = []
+    if cylinders and h_loops and not hatch_full:
+        try:
+            _axu = all(it["axis"] == u_ax for it in tit) if tit else False
+            if tit and _axu:
+                _hu = [q[0] for lp in h_loops for q in lp]
+                _hv = [q[1] for lp in h_loops for q in lp]
+                _hmin, _hmax = min(_hu), max(_hu)
+                _segs = []
+                _cbv = None
+                for c in cylinders:
+                    try:
+                        av = [float(x) for x in (c.get("axis") or [0, 0, 0])]
+                        if max(range(3), key=lambda i: abs(av[i])) != u_ax:
+                            continue
+                        p = [float(x) for x in (c.get("axis_point_mm") or [0, 0, 0])]
+                        if abs(p[sight] - float(cut_o[sight])) > 0.3:
+                            continue
+                        rr = 0.5 * float(c.get("diameter_mm") or 0.0)
+                        rg = c.get("axial_range_mm") or []
+                        if rr <= 0 or len(rg) != 2:
+                            continue
+                        u0 = min(float(rg[0]), float(rg[1])) * u_sg
+                        u1 = max(float(rg[0]), float(rg[1])) * u_sg
+                        if u0 > u1:
+                            u0, u1 = u1, u0
+                        _segs.append((u0, u1, rr))
+                        if _cbv is None:
+                            _cbv = p[v_ax] * v_sg
+                    except Exception:
+                        continue
+                if _segs and _cbv is not None:
+                    _umin = min(s[0] for s in _segs)
+                    _umax = max(s[1] for s in _segs)
+                    if _hmax < _umax - 0.5:
+                        _us = set([round(_hmax, 3), round(_umax, 3)])
+                        for (u0, u1, rr) in _segs:
+                            for uu in (u0, u1):
+                                if _hmax - 0.01 <= uu <= _umax + 0.01:
+                                    _us.add(round(uu, 3))
+                        _us = sorted(_us)
+                        _thr = []
+                        for it in tit:
+                            if not it["ext"] and it["axis"] == u_ax:
+                                _ta, _tb = sorted((it["a0"] * u_sg, it["a1"] * u_sg))
+                                _thr.append((_ta, _tb, 0.5 * it["min"]))
+                        _rects = []
+                        for _i2 in range(len(_us) - 1):
+                            _ua, _ub = _us[_i2], _us[_i2 + 1]
+                            if _ub - _ua < 0.05:
+                                continue
+                            _um = 0.5 * (_ua + _ub)
+                            _rs = [rr for (u0, u1, rr) in _segs if u0 - 1e-6 <= _um <= u1 + 1e-6]
+                            if not _rs:
+                                continue
+                            _ro, _ri = max(_rs), min(_rs)
+                            for (_ta, _tb, _tr) in _thr:
+                                if _ta <= _um <= _tb:
+                                    _ri = _tr
+                                    _ro = max(_ro, _tr + 0.01)
+                                    break
+                            if _ro - _ri < 0.05:
+                                continue
+                            _rects.append((_ua, _ub, _ri, _ro))
+                        _mrects = []
+                        for (_ua, _ub, _ri, _ro) in _rects:
+                            if (_mrects and abs(_mrects[-1][2] - _ri) < 1e-6
+                                    and abs(_mrects[-1][3] - _ro) < 1e-6
+                                    and abs(_mrects[-1][1] - _ua) < 0.05):
+                                _mrects[-1] = (_mrects[-1][0], _ub, _ri, _ro)
+                            else:
+                                _mrects.append((_ua, _ub, _ri, _ro))
+                        for (_ua, _ub, _ri, _ro) in _mrects:
+                            h_loops.append([(_ua, _cbv + _ri), (_ub, _cbv + _ri),
+                                            (_ub, _cbv + _ro), (_ua, _cbv + _ro)])
+                            h_loops.append([(_ua, _cbv - _ro), (_ub, _cbv - _ro),
+                                            (_ub, _cbv - _ri), (_ua, _cbv - _ri)])
+                        _gap_ranges = [(_mr[0], _mr[1]) for _mr in _mrects]
+        except Exception:
+            pass
+    for _it0, _hp0, _a00, _a10, _cb0, _r0 in _plans:
         _sub0 = {k: sec_layers[k] for k in ("OUTLINE", "HIDDEN", "THIN", "CENTER") if sec_layers.get(k)}
         if _sub0:
-            _clipped = _clip_layers_rect(_sub0, r, keep_inside=False)
+            _clipped = _clip_layers_rect(_sub0, _r0, keep_inside=False)
             for k in list(_sub0.keys()):
                 sec_layers[k] = _clipped.get(k, [])
+    # ---- 统一重画 ----
+    for it, _hp2, a0, a1, cb, _r in _plans:
+        maj = it["maj"]
+        mn = it["min"]
         for sgn in (-1.0, 1.0):
             bmaj = cb + sgn * 0.5 * maj
             bmin = cb + sgn * 0.5 * mn
@@ -1055,7 +1170,15 @@ def _simplify_section_threads(layers, hatch_loops, features, view_axis, tgt, cut
             sec_layers.setdefault("OUTLINE", []).append(
                 {"type": "LINE", "p1": _hp2(ae, cb - 0.5 * maj),
                  "p2": _hp2(ae, cb + 0.5 * maj)})
-        if not it["ext"]:
+        _skip_inner = False
+        if (not it["ext"]) and (not hatch_full) and _gap_ranges and it["axis"] == u_ax:
+            _ta2, _tb2 = sorted((it["a0"] * u_sg, it["a1"] * u_sg))
+            _gstart, _gend = _ta2, _ta2
+            for (g0, g1) in sorted(_gap_ranges):
+                if g0 <= _gend + 0.05 and g1 > _gend and g1 >= _ta2 - 0.05:
+                    _gend = g1
+            _skip_inner = _gend >= _tb2 - 0.05
+        if not it["ext"] and not hatch_full and not _skip_inner:
             # 内螺纹剖面线止于牙顶（小径）：把牙顶孔径区间作内环加入奇偶剖面区
             h_loops.append([_hp2(a0, cb - 0.5 * mn), _hp2(a0, cb + 0.5 * mn),
                             _hp2(a1, cb + 0.5 * mn), _hp2(a1, cb - 0.5 * mn)])
@@ -1190,7 +1313,19 @@ def _section_style_override(shape, srp, summary, view_axis, tgt, proj, extra_sec
                 if abs(_p0[_sight] - float(_cut_o[_sight])) > 0.5 * _maj + 0.5:
                     continue
                 _ivs = []
-                if _nl and _nl > 0.5:
+                # 先按「段直径 ≈ 螺纹大径」选段（同轴多段时长度相近的段可能属于另一处螺纹或光孔）
+                try:
+                    _ds = []
+                    for _sg in _segs:
+                        _sd = float(_sg.get("d") or 0.0)
+                        if abs(_sd - _maj) <= max(0.3, 0.03 * _maj):
+                            _ds.append((min(float(_sg["t0"]), float(_sg["t1"])),
+                                        max(float(_sg["t0"]), float(_sg["t1"]))))
+                    if _ds:
+                        _ivs = [(float(_p0[_ha]) + a, float(_p0[_ha]) + b) for a, b in _ds]
+                except Exception:
+                    _ivs = []
+                if not _ivs and _nl and _nl > 0.5:
                     _ivs = [(float(_p0[_ha]) + a, float(_p0[_ha]) + b) for a, b in _mrg
                             if abs((b - a) - _nl) <= max(0.6, 0.06 * _nl)]
                 if not _ivs:
@@ -1215,9 +1350,25 @@ def _section_style_override(shape, srp, summary, view_axis, tgt, proj, extra_sec
                 continue
             if _min <= 0 or _min >= _maj:
                 _min = _maj * 0.85
+            _a0x, _a1x = sorted((float(_ar[0]), float(_ar[1])))
+            # 外螺纹轴向区间：Thread 特征 bbox 的轴向跨度≈特征长度时优先 bbox
+            # （NX 的 axial_range 有时和几何不同坐标系，例如阀体 M16: axial_range [0.5,12]，bbox y [22,34]）
+            try:
+                _tlx = float(_t.get("length") or 0.0)
+            except Exception:
+                _tlx = 0.0
+            _tbxx = _t.get("bbox")
+            if (isinstance(_tbxx, (list, tuple)) and len(_tbxx) == 6 and _tlx > 0.5):
+                try:
+                    _bx0, _bx1 = float(_tbxx[_ha]), float(_tbxx[3 + _ha])
+                    if abs(abs(_bx1 - _bx0) - _tlx) <= max(0.8, 0.12 * _tlx):
+                        _a0x, _a1x = sorted((_bx0, _bx1))
+                except Exception:
+                    pass
             _tit.append({"axis": _ha, "ext": True, "maj": _maj, "min": _min,
-                         "a0": min(float(_ar[0]), float(_ar[1])),
-                         "a1": max(float(_ar[0]), float(_ar[1])), "pos": _p0})
+                         "a0": _a0x,
+                         "a1": _a1x, "pos": _p0})
+        _plans1 = []
         for _it in _tit:
             _ha = _it["axis"]
             _bxv = [x for x in _inpl if x != _ha]
@@ -1241,15 +1392,17 @@ def _section_style_override(shape, srp, summary, view_axis, tgt, proj, extra_sec
             _ru = [q[0] for q in _cc]
             _rv = [q[1] for q in _cc]
             _r = (min(_ru), min(_rv), max(_ru), max(_rv))
-
-            def _inb(q, r=_r, m=0.3):
-                return r[0] - m <= q[0] <= r[2] + m and r[1] - m <= q[1] <= r[3] + m
-
+            _plans1.append((_it, _hp2, _a0, _a1, _cb, _r))
+        # 先统一清理原始图元，再统一重画（逐项清+画会让后一项把前一项的重画线裁掉）
+        for _it0, _hp0, _a00, _a10, _cb0, _r0 in _plans1:
             _sub1 = {_k: sec_layers[_k] for _k in ("OUTLINE", "HIDDEN", "THIN") if sec_layers.get(_k)}
             if _sub1:
-                _cl1 = _clip_layers_rect(_sub1, _r, keep_inside=False)
+                _cl1 = _clip_layers_rect(_sub1, _r0, keep_inside=False)
                 for _k in list(_sub1.keys()):
                     sec_layers[_k] = _cl1.get(_k, [])
+        for _it, _hp2, _a0, _a1, _cb, _r in _plans1:
+            _maj = _it["maj"]
+            _min = _it["min"]
             for _sgn in (-1.0, 1.0):
                 _bmaj = _cb + _sgn * 0.5 * _maj
                 _bmin = _cb + _sgn * 0.5 * _min
@@ -3727,7 +3880,9 @@ def build(job):
                     or (section_info.get("cut_origin") if isinstance(section_info, dict) else None)
                     or [0.0, 0.0, 0.0])
             _sl2, _sh2 = _simplify_section_threads(
-                section.get("layers"), section.get("hatch_loops"), features, view_axis, "front", _sco)
+                section.get("layers"), section.get("hatch_loops"), features, view_axis, "front", _sco,
+                hatch_full=bool(section.get("hatch_full")),
+                cylinders=(summary_for_rules.get("cylinders") or None))
             section["layers"] = _sl2
             section["hatch_loops"] = _sh2
         except Exception:
