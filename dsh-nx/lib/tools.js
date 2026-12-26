@@ -1404,6 +1404,8 @@ export function createNxTools(bridge) {
       designer: { type: 'string', description: 'designer name for the title block' },
       checker: { type: 'string', description: 'checker name for the title block' },
       company: { type: 'string', description: 'company shown in the title block' },
+      engine: { type: 'string', description: 'auto (default: use gb-drawing-kit when installed, fall back to NX internal), kit (must use kit), nx (always NX internal)' },
+      outDir: { type: 'string', description: 'output directory for the kit engine (default: <bridge out>/kit)' },
     },
     timeoutMs: 600_000,
     run: (args) => call('drawing', {
@@ -1425,6 +1427,8 @@ export function createNxTools(bridge) {
       designer: args.designer,
       checker: args.checker,
       company: args.company,
+      engine: args.engine,
+      outDir: args.outDir,
     }, 540_000),
     render: (_args, value) => text(
       `sheet ${value.sheet?.name ?? '?'}  ${round(value.sheet?.width)}×${round(value.sheet?.height)} mm` +
@@ -1440,7 +1444,11 @@ export function createNxTools(bridge) {
           ? `section ${value.section.view} through the part (internal features found)`
           : `no section: ${value.section.reason}`
         : '',
-      value.frame ? `GB frame + title block drawn (${value.frame.curves ?? '?'} curves, bottom-right)` : '',
+      value.engine === 'kit'
+        ? `engine kit: ${value.kit?.size ?? '?'} @ ${value.kit?.scale ?? '?'}  ` +
+          `audit ${value.kit?.errors ?? 0} ERROR / ${value.kit?.warnings ?? 0} WARN` +
+          (value.kit?.pdf ? `  → ${value.kit.pdf}` : '')
+        : (value.frame ? `GB frame + title block drawn (${value.frame.curves ?? '?'} curves, bottom-right)` : ''),
       ...(value.notes ?? []).map((line) => `note: ${line}`),
     ),
   }));

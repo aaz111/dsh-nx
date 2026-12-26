@@ -15,8 +15,9 @@
  */
 
 import { spawn } from 'node:child_process'
+import { existsSync, readdirSync } from 'node:fs'
 import { copyFile, mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 
 /** Commands the panel may fire. Motion and raw `exec` stay out on purpose. */
@@ -205,6 +206,82 @@ async function pickPartFile() {
   return picked
 }
 
+/** gb-drawing-kit availability (same discovery as python/kit_draw.py). Cached 60 s. */
+let _kitProbe = { at: 0, value: null }
+
+function _kitScriptsRoots() {
+  const roots = []
+  const env = process.env.GB_DRAWING_KIT_HOME || process.env.DSH_GB_KIT
+  if (env) roots.push(env)
+  const home = homedir()
+  roots.push(join(home, '.dsh', 'skills', 'gb-drawing-kit'))
+  roots.push(join(home, '.dsh', 'skills', 'gb-drawing-kit', 'scripts'))
+  return roots
+}
+
+function _kitPythonCandidates() {
+  const out = []
+  const env = process.env.GB_DRAWING_KIT_PYTHON || process.env.DSH_GB_KIT_PYTHON
+  if (env) out.push(env)
+  const home = homedir()
+  out.push(join(home, '.dsh', 'skills', 'gb-drawing-kit', 'venv', 'Scripts', 'python.exe'))
+  out.push(join(home, '.dsh', 'skills', 'gb-drawing-kit', '.venv', 'Scripts', 'python.exe'))
+  // venvs of a kit test folder (E:\GRAPH\nx_work\<test>\venv was the real setup)
+  for (const root of (process.env.GB_DRAWING_KIT_VENV_ROOTS || '').split(';').concat(['E:\\GRAPH\\nx_work', 'D:\\dsh\\work\\nx'])) {
+    if (!root || !existsSync(root)) continue
+    try {
+      for (const child of readdirSync(root).slice(0, 60)) {
+        for (const sub of ['venv', '.venv']) {
+          const probe = join(root, child, sub, 'Scripts', 'python.exe')
+          if (existsSync(probe)) out.push(probe)
+        }
+      }
+    } catch { /* a busy folder must not break detection */ }
+  }
+  for (const name of ['python', 'python3']) out.push(name)
+  return out
+}
+
+function _hasOcp(exe) {
+  return new Promise((resolvePromise) => {
+    let done = false
+    try {
+      const child = spawn(exe, ['-c', 'import OCP'], { windowsHide: true, stdio: 'ignore' })
+      const timer = setTimeout(() => { if (!done) { done = true; try { child.kill() } catch { /* */ } resolvePromise(false) } }, 15000)
+      child.on('error', () => { if (!done) { done = true; clearTimeout(timer); resolvePromise(false) } })
+      child.on('close', (code) => { if (!done) { done = true; clearTimeout(timer); resolvePromise(code === 0) } })
+    } catch {
+      if (!done) { done = true; resolvePromise(false) }
+    }
+  })
+}
+
+/** { installed, scripts, python, reason } — kit dir + a python that imports OCP. */
+export async function detectKit() {
+  if (_kitProbe.value && Date.now() - _kitProbe.at < 60000) return _kitProbe.value
+  let scripts = null
+  for (const root of _kitScriptsRoots()) {
+    for (const probe of [root, join(root, 'scripts')]) {
+      if (existsSync(join(probe, 'step_read_part.py'))) { scripts = probe; break }
+    }
+    if (scripts) break
+  }
+  let python = null
+  if (scripts) {
+    for (const exe of _kitPythonCandidates()) {
+      if (!exe) continue
+      if ((exe.includes('\\') || exe.includes('/')) && !existsSync(exe)) continue
+      if (await _hasOcp(exe)) { python = exe; break }
+    }
+  }
+  let reason = ''
+  if (!scripts) reason = 'gb-drawing-kit not found (install the skill or set GB_DRAWING_KIT_HOME)'
+  else if (!python) reason = 'no python with cadquery-ocp found (create a venv or set GB_DRAWING_KIT_PYTHON)'
+  const value = { installed: Boolean(scripts && python), scripts, python, reason }
+  _kitProbe = { at: Date.now(), value }
+  return value
+}
+
 export function registerPanelRoutes({ webServer, bridge, outputDir }) {
   const lastActions = []
 
@@ -217,6 +294,12 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
       const url = new URL(req.url ?? '/dsh-nx/state', 'http://localhost')
       const probe = url.searchParams.get('probe') === '1'
       const status = bridge.status()
+      let kitEngine
+      try {
+        kitEngine = await detectKit()
+      } catch (error) {
+        kitEngine = { installed: false, scripts: null, python: null, reason: String(error?.message ?? error) }
+      }
       const payload = {
         bridge: {
           running: status.running === true,
@@ -225,6 +308,7 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
           nxHome: status.nxHome ?? null,
           commands: Array.isArray(status.commands) ? status.commands.length : 0,
         },
+        engines: { kit: kitEngine, nx: { installed: true } },
         nx: null,
         probe: null,
         probeError: null,
@@ -427,6 +511,23 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
     }
     return direct
   }
+
+  routes.push({
+    kind: 'exact',
+    path: '/dsh-nx/session/stop',
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        send(res, 405, { ok: false, error: 'POST required' })
+        return
+      }
+      try {
+        await bridge.stop('closed from the NX panel')
+        send(res, 200, { ok: true })
+      } catch (error) {
+        send(res, 200, { ok: false, error: String(error?.message ?? error) })
+      }
+    },
+  })
 
   routes.push({
     kind: 'exact',

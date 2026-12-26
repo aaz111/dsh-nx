@@ -2,7 +2,7 @@
 
 **Siemens NX 插件 · DeepSeek Harness 侧栏工作台**
 
-**当前版本：1.0.10** · npm 包名 `@aaz111/dsh-nx`
+**当前版本：1.2.101** · npm 包名 `@aaz111/dsh-nx`
 
 ![npm](https://img.shields.io/npm/v/@aaz111/dsh-nx.svg)
 [![dsh.so install · dsh 0.2.1-rc.5](https://cdn.dsh.so/badge/install/dsh-nx-3@0.2.1-rc.5.svg)](https://www.dsh.so/artifact/dsh-nx-3/?ref=badge-install)
@@ -10,6 +10,7 @@
 在后台 NX 会话中完成三维建模、工程图纸、格式导出、装配管理与有限元分析，全部通过工具调用或侧栏面板驱动，无需手动操作 NX 图形界面。
 甚至可以用许愿式的要求建模，但是ai生成不保证完全准确，生成结果需人工复核。
 
+**插件只是辅助效率工具，而不是自动化工具。为什么不做成自动化？因为返回码正确不代表产物符合要求，设计和制图最终仍需人工审查**
 
 ---
 
@@ -26,7 +27,7 @@
 | **基准与草图** | `nx_datum` `nx_sketch` | 基准平面/轴/点；矩形/圆/直线/多段线草图（自动约束），可直接拉伸/切除 |
 | **布尔与细化** | `nx_boolean` `nx_fillet` `nx_chamfer` `nx_hole` `nx_thread` `nx_shell` | 合并/切除/相交，圆角，倒角，真实 NX 孔特征，内螺纹（符号+详细），抽壳 |
 | **变换与阵列** | `nx_transform` `nx_pattern` `nx_expression` | 移动/旋转/镜像，线性/环形阵列，读写参数表达式 |
-| **工程图纸** | `nx_drawing` `nx_pdf` `nx_dimension` `nx_annotate` | 自动投影视图（**只出能标全尺寸的最少数量**：板件 2 个、回转件 2 个）+ 图纸，导出 PDF，原生尺寸标注（读数随模型联动） |
+| **工程图纸** | `nx_drawing` `nx_pdf` `nx_dimension` `nx_annotate` | 自动投影视图（**只出能标全尺寸的最少数量**：板件 2 个、回转件 2 个）+ 图纸，导出 PDF，原生尺寸标注（读数随模型联动）。装了 `gb-drawing-kit` 且有 OCP python 时自动改走 kit 出图（见 2.9） |
 | **制图补充** | `nx_section_view` `nx_detail_view` `nx_note` | 剖视图（指定剖切线），局部放大图（圆形区域 + 比例），文字注释（自动选中文字体） |
 | **BOM 与批量出图** | `nx_bom_table` `nx_batch_drawings` | 在图纸上画明细表（自绘表格线 + 每格注释），逐件 A3 图纸 + PDF；代号/名称可用 `labels` 覆盖 |
 | **格式导出** | `nx_export` | STEP / IGES / STL（等待 NX 异步翻译器完成） |
@@ -89,7 +90,7 @@ pnpm add file:<解压目录>/dsh-nx
 > npm 上的 `dsh-nx` 是另一个作者的包，与本项目无关。GitHub 仓库仍是
 > [github.com/aaz111/dsh-nx](https://github.com/aaz111/dsh-nx)。
 
-**DSH 版本支持**：`engines.dsh` 为 `>=0.1.0-rc.7`；`@deepseek-ai/dsh-tools` 的 peer 覆盖 0.0.x / 0.1.x / 0.2.x，并单列 `>=0.2.2-rc.1 <0.3.0-0` 一档以容纳 0.2.2-rc.* 这类预发布。DSH 判定插件兼容性时**优先看 `engines.dsh`，有它时 peer 不参与**；插件市场卡片会把两条取交集，因此 `dsh-tools` peer 的上界决定卡片是否标红。若卡片仍显示红色但 `engines.dsh` 已满足，可直接从 GitHub 安装，或用 `dsh plugin allow-version @aaz111/dsh-nx@1.0.10 <运行时版本>` 放行该精确版本对。
+**DSH 版本支持**：`engines.dsh` 为 `>=0.1.0-rc.7`；`@deepseek-ai/dsh-tools` 的 peer 覆盖 0.0.x / 0.1.x / 0.2.x，并单列 `>=0.2.2-rc.1 <0.3.0-0` 一档以容纳 0.2.2-rc.* 这类预发布。DSH 判定插件兼容性时**优先看 `engines.dsh`，有它时 peer 不参与**；插件市场卡片会把两条取交集，因此 `dsh-tools` peer 的上界决定卡片是否标红。若卡片仍显示红色但 `engines.dsh` 已满足，可直接从 GitHub 安装，或用 `dsh plugin allow-version @aaz111/dsh-nx@1.2.101 <运行时版本>` 放行该精确版本对。
 
 **前提**：本地已安装 Siemens NX。安装路径由 `nxHome` 配置项或 `UGII_BASE_DIR` 环境变量指定；两者都不给时自动探测：先校验 `UGII_BASE_DIR` 确实是 NX 根，再扫常见 Siemens 目录及其两层子目录，最后扫所有存在盘符根（A:–Z:）的一层子目录，取第一个带 `NXBIN\run_journal.exe` 的目录。FE 工具额外需要 `simulation` / `nastran` 许可证。
 
@@ -144,6 +145,7 @@ nx_python          # 执行 NXOpen Python 代码
   - 装配：装配清单 / BOM 表（可选中英文 + 七列）/ BOM CSV / 间隙检查 / 爆炸图 / 批量出图
 - **上一步结果**：显示最近操作的输出摘要 + 文件链接（点击可预览/打开文件夹）
 - **最近产物**：输出目录下的最新文件列表，新文件标绿点
+- **出图引擎**：auto / kit / nx 三选一（存 localStorage `dsh-nx.engine`）；选 kit 但未安装时给出 gb-drawing-kit 仓库链接；仅对 `nx_drawing` 与 `nx_batch_drawings` 生效（`nx_pdf` 仍走 NX 内部打印）
 - **3D 预览**：点击预览按钮查看 STL 网格渲染（支持剖切滑杆）
 
 ### 2.4 配置项
@@ -240,6 +242,45 @@ nx_bom_table fixedColumns=true                # 沿用默认列宽，不做自�
 
 **重复调用会替换而非叠加**：上次表格占用的区域记在零件的 `DSH_NX_BOM_REGION` 用户属性里，重画前先删掉区域内的曲线与注释。但图纸注释删不掉这件事有前提——只能删自己按区域记录过的那些，见「已知限制」。
 
+### 2.9 gb-drawing-kit 出图引擎
+
+`nx_drawing` 默认 `engine: auto`：能探测到 `gb-drawing-kit` skill 且有一个装得下 `cadquery-ocp` 的 Python 时，走 kit 出图；否则回退到 NX 内部出图。`engine: kit` 强制走 kit（缺依赖直接报错），`engine: nx` 强制走 NX 内部出图。
+
+```
+nx_drawing                  # auto：有 kit 就 kit，没有就 NX
+nx_drawing engine=kit       # 强制 kit，缺依赖时报错
+nx_drawing engine=nx        # 强制 NX 内部出图
+nx_drawing outDir=E:\...    # kit 引擎的输出目录（默认 <bridge out>/kit）
+```
+
+**分工**：NX 只导出 STEP（`nx_export`）；视图、GB 图框标题栏、剖面线、标注、审图全部由 kit 的 OCP HLR + `GBDrawingSheet` + `gb_audit` 完成。
+
+**规则仍是 dsh-nx 的**（`kit_rules.py` + `kit_features.py`，两条路共用）：
+
+- **视图要覆盖全部特征，不是固定「最少两个视图」**：`kit_features` 从面级 B-Rep 抽出特征清单 —— 孔组（同位置的多段圆柱合并成沉孔/阶梯孔，再按规格归并成 N× 同规格孔）、T 型槽（槽口 / 槽肩 / 槽底）；`kit_adapt.decide_views` 按「尺寸 + 孔轴方向 + 槽截面方向」贪心选视图。工作台（40a010）因此出 **top + front + left** 三视图：左视给 T 型槽截面，俯视给孔圆。
+- **第一角网格布局**（`VIEW_GRID`/`layout_block`/`place_block`）：俯视在主视正下、左视在正右；块按真实视图外包尺寸套图幅（不再拿 bbox 当两视图并排估算）。
+- **隐藏线**：有孔/沉孔的零件，俯视/主视带 HIDDEN 层（虚线）—— 底面沉孔必须在俯视里能看见。
+- 视图间距 ≥10% 幅宽、20 mm 尺寸走廊、剖切面选在最多内孔处、图幅/比例 1:1 优先照旧。
+- **特征标注**：孔组引线（`N×Φd 沉孔ΦD↓h`）、槽口宽与槽深（在截面视图上）、孔组明细表（标题栏上方）；**有槽的复杂件再补全**：俯视总宽、孔位 x/y 坐标开链、T 槽节距链、槽肩宽/肩深、底部凹槽宽深、侧面凹槽宽高与位置、未注圆角 R2.5 技术要求。
+- **自动剖视 + 微小结构局部放大**：有槽复杂件自动选剖切位替换视图（条件：剖视 2D 范围与原视图一致 = 仍能完整表达原视图所有尺寸、剖面环 ≤2 不碎；剖切位置线细点画线贯穿视图 + 两端粗短画/投射箭头（方向随视线）+ A—A 名）。**局部放大改为通用「微特征」触发（不写死特征类型）**：候选原子 = 槽（任意六面开口/走向：开口宽/槽深/槽肩宽/槽肩深）+ 小台阶（`detect_steps`：相邻 ledge 面小落差 dz）；`min_dim × 视图比例 < 8 mm`（纸面，`MICRO_FEATURE_PAPER_MM`）即触发；剖视图只取被剖切面切到的原子；2D 聚类 → 同型簇去重 + 对称镜像簇去重（关于视图中心镜像且尺寸同型只放大一处）→ 每簇一张放大图（自动选倍数 `detail_scale`、自动找位置）；`min_dim / 零件同轴总长 > 20%` 的大台阶/主轮廓不算微特征。**局部放大图带统一圆形边框**：细实线圆直径 127.5 mm（Ø170 半径再缩 1/4；图幅短边 ×0.36 封顶），内容按圆内径自适应实际倍数、能落标准档时对齐并把比例文字改为实际值；**多张放大图竖向对齐**（同 x 中心线、间距 14 mm 紧排）。
+- **槽识别覆盖六个开口面**（`detect_slots`）：±X/±Y/±Z 任意外表面的断口槽（通槽/T 型槽）与内环盲槽（局部凹槽/槽腔；孔 wire 不算）都能识别；槽走向轴进 `slot_dirs` 决定剖面视向（侧面槽/底面槽同样可触发自动剖视），候选剖切位含槽跨度中点，剖切符号支持竖线/横线与 up/down/left/right 箭头。鞍座（侧面 + 底面盲槽）因此出 `top+front+left` + A—A 剖视。
+- **半剖 / 局部剖**（`kit_render` 规则 `section_style`: `full`(默认) | `half` | `local`）：`half` 以视图对称中心线为界，一半外形视图、一半剖视图（中心线绘点画线）；`local` 为外形视图 + 底部盲槽局部剖窗口（每个窗口切在对应槽跨度中心，可不同切深；波浪线围出、窗口内用剖视替换外形）。2D 裁剪支持线段/多边形/HLR 图层（`_clip_line` / `_clip_poly_rect` / `_clip_layers_rect`）。
+- **局部剖候选**：底部盲槽 + **沉头孔**（剖切面过孔轴，按纸面尺寸小优先、贪心选不重叠窗口）；半剖/局部剖模式下同样启用自动局部放大（外形特征 + 剖切后暴露的孔/台阶特征都参与判定；外表面特征优先，剖后暴露特征排后）。
+- **特征覆盖数**随结果返回：`features.holes / slots / hole_axes / slot_dirs`。
+- **螺纹画法（阶段 49~72）**：NX Thread 特征驱动；剖视图内/外螺纹按国标简化（牙顶粗实线 + 牙底细实线 + 终止线；内螺纹剖面线止于牙顶）；轴向视图里螺纹孔为小径粗整圆 + 大径细 3/4 圆；区间按「段直径≈大径」选段、外螺纹 bbox 优先；类型未知的重复记录不生成假外螺纹（阶段 72 修复阀体内螺纹取错整段、掩盖内部特征）。
+- **补全标注**：孔位坐标开链、台阶链、直径台阶、孔距链、端视总体尺寸；孔组明细表（螺纹/沉孔/光孔）；小图幅（A4H/A3）尺寸走廊与视图间距自动收紧；孔标注标签与其它视图冲突时自动改放 top 视图上方。
+- **装配图**（阶段 60~65）：中心剖视 A—A + 俯视；BOM 明细栏 + 球标（按暴露比分散到各视图、避免正交与交叉）；子件螺纹与局部放大；横板两视图左右并排。
+
+kit 只提供画布、HLR 和审图。
+
+**环境要求**：
+- `gb-drawing-kit` skill（默认 `~/.dsh/skills/gb-drawing-kit`，或用 `GB_DRAWING_KIT_HOME` 指定）
+- 一个能 `import OCP` 的 Python（venv 里 `pip install "cadquery-ocp>=7.7.2,<7.9.4" ezdxf reportlab pymupdf`），用 `GB_DRAWING_KIT_PYTHON` 指定，或放在 `~/.dsh/skills/gb-drawing-kit/.venv`、`E:\GRAPH\nx_work\*\venv` 等探测路径下
+
+**实测**（2026-12-15，13 件样本）：kit 路径 13/13 全部 `ERROR=0`；NX 内部出图对照 `--strict` 13/13 FAIL（图框压线、字体、中心线）。
+
+**注意**：走 kit 时 NX 里**不建图纸视图**（`nx_info` 看不到 sheet），`nx_dimension` / `nx_pdf` 对这次出图不适用（kit 自己出 PDF）。切回 `engine: nx` 才有 NX 图纸。
+
 ---
 
 ## 三、安全说明
@@ -280,5 +321,14 @@ nx_bom_table fixedColumns=true                # 沿用默认列宽，不做自�
 
 
 
-> **License**: MIT  
+> **License**: MIT
 
+## 五、版本记录
+
+| 版本 | 日期 | 主要内容 |
+|---|---|---|
+| 1.2.101 | 2026-12-26 | 新增 gb-drawing-kit 出图引擎（规则驱动的视图/剖视/局部放大/标注/审图）；阶段 37~72 制图规则与修复（螺纹简化画法、半剖/局部剖、装配图与球标、补全标注、孔组明细表、A4H 小图幅、阀体内螺纹区间与剖面环修复等），共 101 项新增/修复 |
+| 1.1.4 | 2026-12-07 | 图纸安全、明细表与保存证据，11 项实机验证修复 |
+| 1.0.10 | 2026-11-26 | 首个以 `@aaz111/dsh-nx` 发布到 npm 的版本 |
+
+完整记录见 [CHANGELOG.md](CHANGELOG.md)。
