@@ -2,7 +2,7 @@
 
 **Siemens NX 插件 · DeepSeek Harness 侧栏工作台**
 
-**当前版本：1.0.10** · npm 包名 `@aaz111/dsh-nx`
+**当前版本：1.2.101** · npm 包名 `@aaz111/dsh-nx`
 
 ![npm](https://img.shields.io/npm/v/@aaz111/dsh-nx.svg)
 [![dsh.so install · dsh 0.2.1-rc.5](https://cdn.dsh.so/badge/install/dsh-nx-3@0.2.1-rc.5.svg)](https://www.dsh.so/artifact/dsh-nx-3/?ref=badge-install)
@@ -27,7 +27,7 @@
 | **基准与草图** | `nx_datum` `nx_sketch` | 基准平面/轴/点；矩形/圆/直线/多段线草图（自动约束），可直接拉伸/切除 |
 | **布尔与细化** | `nx_boolean` `nx_fillet` `nx_chamfer` `nx_hole` `nx_thread` `nx_shell` | 合并/切除/相交，圆角，倒角，真实 NX 孔特征，内螺纹（符号+详细），抽壳 |
 | **变换与阵列** | `nx_transform` `nx_pattern` `nx_expression` | 移动/旋转/镜像，线性/环形阵列，读写参数表达式 |
-| **工程图纸** | `nx_drawing` `nx_pdf` `nx_dimension` `nx_annotate` | 自动投影视图（**只出能标全尺寸的最少数量**：板件 2 个、回转件 2 个）+ 图纸，导出 PDF，原生尺寸标注（读数随模型联动）。装了 `gb-drawing-kit` 且有 OCP python 时自动改走 kit 出图（见 2.6） |
+| **工程图纸** | `nx_drawing` `nx_pdf` `nx_dimension` `nx_annotate` | 自动投影视图（**只出能标全尺寸的最少数量**：板件 2 个、回转件 2 个）+ 图纸，导出 PDF，原生尺寸标注（读数随模型联动）。装了 `gb-drawing-kit` 且有 OCP python 时自动改走 kit 出图（见 2.9） |
 | **制图补充** | `nx_section_view` `nx_detail_view` `nx_note` | 剖视图（指定剖切线），局部放大图（圆形区域 + 比例），文字注释（自动选中文字体） |
 | **BOM 与批量出图** | `nx_bom_table` `nx_batch_drawings` | 在图纸上画明细表（自绘表格线 + 每格注释），逐件 A3 图纸 + PDF；代号/名称可用 `labels` 覆盖 |
 | **格式导出** | `nx_export` | STEP / IGES / STL（等待 NX 异步翻译器完成） |
@@ -90,7 +90,7 @@ pnpm add file:<解压目录>/dsh-nx
 > npm 上的 `dsh-nx` 是另一个作者的包，与本项目无关。GitHub 仓库仍是
 > [github.com/aaz111/dsh-nx](https://github.com/aaz111/dsh-nx)。
 
-**DSH 版本支持**：`engines.dsh` 为 `>=0.1.0-rc.7`；`@deepseek-ai/dsh-tools` 的 peer 覆盖 0.0.x / 0.1.x / 0.2.x，并单列 `>=0.2.2-rc.1 <0.3.0-0` 一档以容纳 0.2.2-rc.* 这类预发布。DSH 判定插件兼容性时**优先看 `engines.dsh`，有它时 peer 不参与**；插件市场卡片会把两条取交集，因此 `dsh-tools` peer 的上界决定卡片是否标红。若卡片仍显示红色但 `engines.dsh` 已满足，可直接从 GitHub 安装，或用 `dsh plugin allow-version @aaz111/dsh-nx@1.0.10 <运行时版本>` 放行该精确版本对。
+**DSH 版本支持**：`engines.dsh` 为 `>=0.1.0-rc.7`；`@deepseek-ai/dsh-tools` 的 peer 覆盖 0.0.x / 0.1.x / 0.2.x，并单列 `>=0.2.2-rc.1 <0.3.0-0` 一档以容纳 0.2.2-rc.* 这类预发布。DSH 判定插件兼容性时**优先看 `engines.dsh`，有它时 peer 不参与**；插件市场卡片会把两条取交集，因此 `dsh-tools` peer 的上界决定卡片是否标红。若卡片仍显示红色但 `engines.dsh` 已满足，可直接从 GitHub 安装，或用 `dsh plugin allow-version @aaz111/dsh-nx@1.2.101 <运行时版本>` 放行该精确版本对。
 
 **前提**：本地已安装 Siemens NX。安装路径由 `nxHome` 配置项或 `UGII_BASE_DIR` 环境变量指定；两者都不给时自动探测：先校验 `UGII_BASE_DIR` 确实是 NX 根，再扫常见 Siemens 目录及其两层子目录，最后扫所有存在盘符根（A:–Z:）的一层子目录，取第一个带 `NXBIN\run_journal.exe` 的目录。FE 工具额外需要 `simulation` / `nastran` 许可证。
 
@@ -145,6 +145,7 @@ nx_python          # 执行 NXOpen Python 代码
   - 装配：装配清单 / BOM 表（可选中英文 + 七列）/ BOM CSV / 间隙检查 / 爆炸图 / 批量出图
 - **上一步结果**：显示最近操作的输出摘要 + 文件链接（点击可预览/打开文件夹）
 - **最近产物**：输出目录下的最新文件列表，新文件标绿点
+- **出图引擎**：auto / kit / nx 三选一（存 localStorage `dsh-nx.engine`）；选 kit 但未安装时给出 gb-drawing-kit 仓库链接；仅对 `nx_drawing` 与 `nx_batch_drawings` 生效（`nx_pdf` 仍走 NX 内部打印）
 - **3D 预览**：点击预览按钮查看 STL 网格渲染（支持剖切滑杆）
 
 ### 2.4 配置项
@@ -266,6 +267,9 @@ nx_drawing outDir=E:\...    # kit 引擎的输出目录（默认 <bridge out>/ki
 - **半剖 / 局部剖**（`kit_render` 规则 `section_style`: `full`(默认) | `half` | `local`）：`half` 以视图对称中心线为界，一半外形视图、一半剖视图（中心线绘点画线）；`local` 为外形视图 + 底部盲槽局部剖窗口（每个窗口切在对应槽跨度中心，可不同切深；波浪线围出、窗口内用剖视替换外形）。2D 裁剪支持线段/多边形/HLR 图层（`_clip_line` / `_clip_poly_rect` / `_clip_layers_rect`）。
 - **局部剖候选**：底部盲槽 + **沉头孔**（剖切面过孔轴，按纸面尺寸小优先、贪心选不重叠窗口）；半剖/局部剖模式下同样启用自动局部放大（外形特征 + 剖切后暴露的孔/台阶特征都参与判定；外表面特征优先，剖后暴露特征排后）。
 - **特征覆盖数**随结果返回：`features.holes / slots / hole_axes / slot_dirs`。
+- **螺纹画法（阶段 49~72）**：NX Thread 特征驱动；剖视图内/外螺纹按国标简化（牙顶粗实线 + 牙底细实线 + 终止线；内螺纹剖面线止于牙顶）；轴向视图里螺纹孔为小径粗整圆 + 大径细 3/4 圆；区间按「段直径≈大径」选段、外螺纹 bbox 优先；类型未知的重复记录不生成假外螺纹（阶段 72 修复阀体内螺纹取错整段、掩盖内部特征）。
+- **补全标注**：孔位坐标开链、台阶链、直径台阶、孔距链、端视总体尺寸；孔组明细表（螺纹/沉孔/光孔）；小图幅（A4H/A3）尺寸走廊与视图间距自动收紧；孔标注标签与其它视图冲突时自动改放 top 视图上方。
+- **装配图**（阶段 60~65）：中心剖视 A—A + 俯视；BOM 明细栏 + 球标（按暴露比分散到各视图、避免正交与交叉）；子件螺纹与局部放大；横板两视图左右并排。
 
 kit 只提供画布、HLR 和审图。
 
@@ -317,4 +321,14 @@ kit 只提供画布、HLR 和审图。
 
 
 
-> **License**: MIT  
+> **License**: MIT
+
+## 五、版本记录
+
+| 版本 | 日期 | 主要内容 |
+|---|---|---|
+| 1.2.101 | 2026-12-26 | 新增 gb-drawing-kit 出图引擎（规则驱动的视图/剖视/局部放大/标注/审图）；阶段 37~72 制图规则与修复（螺纹简化画法、半剖/局部剖、装配图与球标、补全标注、孔组明细表、A4H 小图幅、阀体内螺纹区间与剖面环修复等），共 101 项新增/修复 |
+| 1.1.4 | 2026-12-07 | 图纸安全、明细表与保存证据，11 项实机验证修复 |
+| 1.0.10 | 2026-11-26 | 首个以 `@aaz111/dsh-nx` 发布到 npm 的版本 |
+
+完整记录见 [CHANGELOG.md](CHANGELOG.md)。

@@ -2,7 +2,7 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循语义化版本。
 
-## [未发布]
+## [1.2.101] - 2026-12-26
 
 ### 新增 · gb-drawing-kit 作为出图引擎
 
