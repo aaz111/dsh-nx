@@ -3975,7 +3975,20 @@ def build(job):
             for _pos in (_g.get("positions") or []):
                 _p0 = [float(x) for x in _pos]
                 _ivs = []
-                if _nl and _nl > 0.5:
+                # 先按「段直径 ≈ 螺纹大径」选段（同轴多段时长度相近的段可能属于另一处螺纹或光孔）
+                _majv = float(_t.get("major") or _g.get("diameter") or 0.0)
+                try:
+                    _ds = []
+                    for _sg in _segs:
+                        _sd = float(_sg.get("d") or 0.0)
+                        if abs(_sd - _majv) <= max(0.3, 0.03 * _majv):
+                            _ds.append((min(float(_sg["t0"]), float(_sg["t1"])),
+                                        max(float(_sg["t0"]), float(_sg["t1"]))))
+                    if _ds:
+                        _ivs = [(float(_p0[_ha]) + a, float(_p0[_ha]) + b) for a, b in _ds]
+                except Exception:
+                    _ivs = []
+                if not _ivs and _nl and _nl > 0.5:
                     _ivs = [(float(_p0[_ha]) + a, float(_p0[_ha]) + b) for a, b in _mrg
                             if abs((b - a) - _nl) <= max(0.6, 0.06 * _nl)]
                 if not _ivs:
@@ -3994,9 +4007,24 @@ def build(job):
                     continue
             except Exception:
                 continue
+            _a0e, _a1e = sorted((float(_ar[0]), float(_ar[1])))
+            # 外螺纹轴向区间：Thread 特征 bbox 轴向跨度≈特征长度时优先 bbox
+            # （NX 的 axial_range 有时和几何不同坐标系，例如阀体 M16: axial_range [0.5,12]）
+            try:
+                _tre = float(_t.get("length") or 0.0)
+            except Exception:
+                _tre = 0.0
+            _tbxe = _t.get("bbox")
+            if (isinstance(_tbxe, (list, tuple)) and len(_tbxe) == 6 and _tre > 0.5):
+                try:
+                    _bx0e, _bx1e = float(_tbxe[_ha]), float(_tbxe[3 + _ha])
+                    if abs(abs(_bx1e - _bx0e) - _tre) <= max(0.8, 0.12 * _tre):
+                        _a0e, _a1e = sorted((_bx0e, _bx1e))
+                except Exception:
+                    pass
             _sth_items.append({"axis": _ha, "ext": True, "maj": float(_t.get("major") or 0.0),
                                "min": float(_t.get("minor") or 0.0),
-                               "a0": float(_ar[0]), "a1": float(_ar[1]), "pos": _p0})
+                               "a0": _a0e, "a1": _a1e, "pos": _p0})
         _zb2_cache = {}
         _mshs2 = None
         _apply = [(v, c, sv, True) for v, c, sv in _sec_list]
