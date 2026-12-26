@@ -1358,7 +1358,389 @@ def main():
             out("scale guard skipped:", repr(error))
             return None
 
+    # ------------------------------------------------------------------ kit
+    # gb-drawing-kit 出图路径：NX 只导出 STEP，视图/图框/剖面线/标注/审图交给 kit。
+    # 实机验证（2026-12-14）：NX 内部出图 --strict 13/13 FAIL；kit 链路 13/13 PASS。
+    # 规则（最少视图 / 第一角 / 间距 / 剖切 / 图幅比例）来自 kit_rules.py ——
+    # 与 dsh-nx 自己出图同一套，不是 kit 自带的（kit 只有画布和审图）。
+    def _kit_draw_module():
+        """Import kit_draw from this worker's directory (it ships next to nxworker.py)."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import importlib
+        return importlib.import_module("kit_draw")
+
+    def cmd_drawing_kit(args):
+        """Draw via gb-drawing-kit. Returns the same shape as cmd_drawing, or raises.
+
+        Raises RuntimeError with a readable reason when kit or its OCP python is missing,
+        so cmd_drawing can fall back to the NX path (engine=auto).
+        """
+        part = display_part()
+        try:
+            part.LoadFully()
+        except Exception:
+            pass
+        kit = _kit_draw_module()
+        ok_kit, ok_py, detail = kit.available()
+        if not (ok_kit and ok_py):
+            raise RuntimeError(detail.get("reason") or "gb-drawing-kit unavailable")
+
+        # 1) NX 只负责几何：导出 STEP（临时文件，画完删）
+        name = fix_text(getattr(part, "Leaf", "") or "drawing")
+        safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name).strip(" .") or "drawing"
+        work = os.path.join(OUT_DIR, "kit")
+        try:
+            os.makedirs(work, exist_ok=True)
+        except Exception:
+            pass
+        step_path = os.path.join(work, safe + ".step")
+        size_arg = str(args.get("size") or "").upper()
+        title = args.get("partName") or name
+        meta = {
+            "title": title,
+            "material": args.get("material") or "",
+            "drawing_no": args.get("drawingNo") or "",
+            "designer": args.get("designer") or "",
+            "checker": args.get("checker") or "",
+            "company": args.get("company") or "",
+        }
+        # NX 的 THREADS 特征（标准/规格/长度/大径…）：STEP 只导出几何，螺纹语义这里取
+        def _collect_threads(part_obj):
+            rows = []
+            for f in list(getattr(part_obj, "Features", []) or []):
+                try:
+                    if str(f.FeatureType) not in ("THREADS", "DETAILED_THREAD", "SYMBOLIC_THREAD"):
+                        continue
+                except Exception:
+                    continue
+                rec = {}
+                try:
+                    exps = list(f.GetExpressions() or [])
+                except Exception:
+                    exps = []
+                for ex in exps:
+                    try:
+                        desc = str(ex.Description or "")
+                    except Exception:
+                        desc = ""
+                    if ")" not in desc:
+                        continue
+                    key = desc.strip().rstrip(")").rsplit(")", 1)[-1].strip().lower()
+                    try:
+                        val = ex.Value
+                    except Exception:
+                        try:
+                            val = ex.StringValue
+                        except Exception:
+                            val = None
+                    rec[key] = val
+                row = {
+                    "journal": str(f.JournalIdentifier),
+                    "size": rec.get("thread size"),
+                    "standard": rec.get("thread standard"),
+                    "length": (rec.get("length") if rec.get("length") is not None
+                               else rec.get("thread depth")),
+                    "major": rec.get("major diameter"),
+                    "minor": rec.get("minor diameter"),
+                    "pitch": rec.get("pitch"),
+                    "angle": rec.get("angle"),
+                    "tap_drill": (rec.get("tapped drill size")
+                                  if rec.get("tapped drill size") is not None
+                                  else rec.get("tap drill diameter")),
+                    "radial_engage": rec.get("radial engage"),
+                }
+                # 非 Detailed 的 THREADS / SYMBOLIC_THREAD（螺纹孔）没有 "Thread Size" 字符串：
+                # 由大径 + 螺距拼出 M 规格（阀体 Threads(15/18) 就是这种）
+                if not row.get("size"):
+                    try:
+                        _mj = float(rec.get("major diameter") or 0.0)
+                        _pt = float(rec.get("pitch") or 0.0)
+                        if _mj > 0:
+                            row["size"] = ("M%g x %g" % (_mj, _pt)) if _pt > 0 else ("M%g" % _mj)
+                    except Exception:
+                        pass
+                # 内螺纹有 Tapped Drill Size（Detailed）/ Tap Drill Diameter（SYMBOLIC_THREAD）；
+                # 外螺纹有 Shaft Size（DETAILED_THREAD）。两者都没有 → 类型未知（kind_known=False），
+                # 交给 kit 先按内孔匹配、匹配不上再按外圆柱匹配。
+                _has_shaft = rec.get("shaft size") is not None
+                _has_tap = (rec.get("tapped drill size") is not None
+                            or rec.get("tap drill diameter") is not None)
+                row["external"] = bool(_has_shaft or (not _has_tap
+                                                      and rec.get("major diameter") is not None))
+                row["kind_known"] = bool(_has_shaft or _has_tap)
+                if rec.get("shaft size") is not None:
+                    row["shaft_size"] = rec.get("shaft size")
+                pts = []
+                try:
+                    for e in list(f.GetEdges()):
+                        try:
+                            for q in e.GetVertices():
+                                pts.append((float(q.X), float(q.Y), float(q.Z)))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                if pts:
+                    row["bbox"] = [min(p[0] for p in pts), min(p[1] for p in pts), min(p[2] for p in pts),
+                                   max(p[0] for p in pts), max(p[1] for p in pts), max(p[2] for p in pts)]
+                if row.get("size"):
+                    rows.append(row)
+            return rows
+        threads = []
+        try:
+            threads = _collect_threads(part)
+        except Exception:
+            threads = []
+        # ---- 装配模式：子件清单（BOM）+ 子件 Thread 特征 + 子件装配位置（供球标）----
+        asm = {"enabled": False, "components": [], "threads": []}
+        try:
+            rc = getattr(getattr(part, "ComponentAssembly", None), "RootComponent", None)
+            kids = list(rc.GetChildren()) if rc is not None else []
+        except Exception:
+            kids = []
+        if kids:
+            try:
+                import NXOpen.UF as _NXUF
+                _uf = _NXUF.UFSession.GetUFSession()
+            except Exception:
+                _uf = None
+            rows = []
+            _thr = list(threads)
+            for c in kids:
+                try:
+                    nm = str(c.DisplayName or c.Name or "")
+                except Exception:
+                    nm = ""
+                origin = [0.0, 0.0, 0.0]
+                path = ""
+                try:
+                    cd = _uf.Assem.AskComponentData(c.Tag) if _uf is not None else None
+                    if cd and len(cd) >= 4 and isinstance(cd[3], (list, tuple)):
+                        origin = [float(cd[3][i]) for i in range(3)]
+                    if cd:
+                        path = str(cd[0] or "")
+                except Exception:
+                    pass
+                try:
+                    pr = c.Prototype
+                    # 装配里子件原型可能未完全加载（Features 为空/无效）→ 按路径打开子件取 Thread 特征
+                    # 两个坑（实测 实训/装配.prt）：
+                    #  1) OpenBaseDisplay 返回 (Part, ...) 的元组，不是 Part —— 不解包 Features 永远是空；
+                    #  2) 子件路径可能是相对文件名（阀体1）或零件已作为显示部件打开（File already exists）。
+                    _pr_ok = None
+                    try:
+                        if pr is not None and len(list(getattr(pr, "Features", []) or [])) > 0:
+                            _pr_ok = pr
+                    except Exception:
+                        _pr_ok = None
+                    if _pr_ok is None:
+                        _ptry = path or ""
+                        if _ptry and not os.path.isabs(_ptry):
+                            try:
+                                _own = str(part.FullPath)
+                            except Exception:
+                                _own = ""
+                            _g = (os.path.join(os.path.dirname(_own), os.path.basename(_ptry))
+                                  if _own else "")
+                            if _g and os.path.exists(_g):
+                                _ptry = _g
+                            elif not os.path.exists(_ptry):
+                                try:
+                                    _loc = find_part_on_disk(os.path.basename(_ptry), _own)
+                                    if _loc:
+                                        _ptry = _loc
+                                except Exception:
+                                    pass
+                        if _ptry and os.path.exists(_ptry):
+                            # 已作为显示部件打开的 → 直接用它（OpenBaseDisplay 对已开文件会抛 File already exists）
+                            try:
+                                for _q in list(NXOpen.Session.GetSession().Parts):
+                                    try:
+                                        if (os.path.normcase(os.path.abspath(str(_q.FullPath)))
+                                                == os.path.normcase(os.path.abspath(_ptry))):
+                                            # 装配里的轻型组件虽在 Parts 列表里，Features 却是空的 ——
+                                            # 只有已完全加载（Features 非空）的部件才可直接用
+                                            if len(list(getattr(_q, "Features", []) or [])) > 0:
+                                                _pr_ok = _q
+                                            break
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                pass
+                            if _pr_ok is None:
+                                try:
+                                    _opened = NXOpen.Session.GetSession().Parts.OpenBaseDisplay(_ptry)
+                                    if isinstance(_opened, (tuple, list)):
+                                        _opened = _opened[0] if len(_opened) else None
+                                    _pr_ok = _opened
+                                except Exception:
+                                    _pr_ok = None
+                    if _pr_ok is not None:
+                        _got = _collect_threads(_pr_ok)
+                        # Thread 特征 bbox 在子件零件坐标系 → 乘组件放置矩阵变到装配空间
+                        # （kit 的孔组位置是装配坐标，用它做「多组同规格孔」的最邻近判定）
+                        try:
+                            _co, _cm = c.GetPosition()
+                            for t in _got:
+                                _bb = t.get("bbox")
+                                if isinstance(_bb, (list, tuple)) and len(_bb) == 6:
+                                    _pts2 = []
+                                    for _ix in (0, 3):
+                                        for _iy in (1, 4):
+                                            for _iz in (2, 5):
+                                                _px, _py, _pz = (float(_bb[_ix]), float(_bb[_iy]),
+                                                                 float(_bb[_iz]))
+                                                _pts2.append((
+                                                    float(_co.X) + float(_cm.Xx) * _px + float(_cm.Yx) * _py + float(_cm.Zx) * _pz,
+                                                    float(_co.Y) + float(_cm.Xy) * _px + float(_cm.Yy) * _py + float(_cm.Zy) * _pz,
+                                                    float(_co.Z) + float(_cm.Xz) * _px + float(_cm.Yz) * _py + float(_cm.Zz) * _pz))
+                                    t["bbox"] = [min(q[0] for q in _pts2), min(q[1] for q in _pts2),
+                                                 min(q[2] for q in _pts2), max(q[0] for q in _pts2),
+                                                 max(q[1] for q in _pts2), max(q[2] for q in _pts2)]
+                        except Exception:
+                            pass
+                        for t in _got:
+                            t["component"] = nm
+                            t["center"] = origin
+                            _thr.append(t)
+                except Exception:
+                    pass
+                # 组件在装配空间的包围盒（bbox）：装配图「互相接触的微小零件」局部放大规则
+                # 需要它来判断零件大小与接触（kit_render._asm_details 用）。
+                bbox = None
+                try:
+                    _prb = c.Prototype
+                    _bd = []
+                    try:
+                        _bd = list(_prb.Bodies) if _prb is not None else []
+                    except Exception:
+                        _bd = []
+                    if not _bd and _prb is not None:
+                        try:
+                            _prb.LoadFully()
+                            _bd = list(_prb.Bodies)
+                        except Exception:
+                            pass
+                    _oc = []
+                    for _b in _bd:
+                        try:
+                            _q = c.FindOccurrence(_b)
+                            if _q is not None:
+                                _oc.append(_q)
+                        except Exception:
+                            pass
+                    if _oc:
+                        _bb = s.Measurement.GetBoundingBoxProperties(
+                            list(_oc), 0, NX.Point3d(0.0, 0.0, 0.0), False)
+                        _lo = _bb[0][0]
+                        _hi = _bb[0][6]
+                        bbox = [float(_lo.X), float(_lo.Y), float(_lo.Z),
+                                float(_hi.X), float(_hi.Y), float(_hi.Z)]
+                except Exception:
+                    bbox = None
+                rows.append({"name": nm, "center": origin, "path": path, "bbox": bbox})
+            asm = {"enabled": True, "components": rows, "threads": _thr}
+            threads = _thr
+        # 收集子件 Thread / bbox 时 OpenBaseDisplay 会把「显示部件」切到子件 → 必须切回装配。
+        # 否则后面 cmd_export 的 display_part() 拿到的是子件：STEP 只导出一个子件（实测 2661 B），
+        # 装配图全错。
+        try:
+            s.Parts.SetDisplay(part, True, True)
+        except Exception:
+            pass
+        # Bodies[0] is not always a solid: a part that still carries the sheet bodies from an
+        # earlier import/history can end with a non-solid, and the default "last body" pick
+        # then exports 0 solids (a 2.6 KB STEP with no geometry). Pick the solids by index.
+        solid_index = [i for i, b in enumerate(part.Bodies) if getattr(b, "IsSolidBody", False)]
+        export_args = {"format": "step", "path": step_path}
+        if solid_index:
+            export_args["bodies"] = solid_index
+        export = cmd_export(export_args)
+        if not os.path.exists(step_path):
+            raise RuntimeError("STEP export produced nothing: %r" % (export,))
+
+        # 2) 规则（dsh-nx 自己的）：选图幅/比例/视图/剖视 —— 由 kit_adapt 在 kit 侧算
+        #    （它需要 step_read_part 的 OCP 摘要；kit_draw.render 会把 rules 留给
+        #    kit_render 现算，所以这里只传覆盖参数）。
+        override = {}
+        if size_arg:
+            override["size"] = size_arg
+        if args.get("viewScale") is not None or args.get("view_scale") is not None:
+            override["scale"] = ratio_value(args.get("viewScale") or args.get("view_scale"))
+        if args.get("views"):
+            chosen = [k for k, v in args["views"].items() if v]
+            if chosen:
+                override["views"] = chosen
+
+        # 3) kit 出图 + 审图
+        out_dir = args.get("outDir") or work
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except Exception:
+            pass
+        result = kit.render(step_path, out_dir, safe,
+                            override or None, meta=meta, threads=threads, assembly=asm)
+
+        # 4) 返回结构与 cmd_drawing 对齐（render/panel 消费的是这些字段）
+        views = result.get("views") or []
+        sheet_info_result = {
+            "name": "kit-" + safe,
+            "width": float(result.get("page_width") or 0.0),
+            "height": float(result.get("page_height") or 0.0),
+            "scale": [float(result.get("scale") or 1.0)] * 2,
+            "projection": "first",
+            "views": [{"name": str(v), "kind": "kit", "scale": result.get("scale"),
+                       "internalScale": result.get("scale")} for v in views],
+        }
+        notes = []
+        if result.get("errors"):
+            notes.append("kit audit: %d ERROR" % result["errors"])
+        return {
+            "sheet": sheet_info_result,
+            "sheets": [sheet_info_result],
+            "reused": False,
+            "views": sheet_info_result["views"],
+            # kit 只按比例阶梯选最小合适图幅，不循环放大到 40%——如实报告覆盖率，
+            # 不要硬写 met=True（render 会打印 "views cover 9.9 % (target 40 %, met)" 自相矛盾）
+            "layout": {"columns": result.get("columns") or (2 if len(views) > 1 else 1),
+                       "gap": result.get("gap"),
+                       "areaRatio": result.get("area_ratio"),
+                       "target": 0.40,
+                       "met": bool((result.get("area_ratio") or 0.0) >= 0.40 - 1e-3)},
+            "section": {"created": bool(result.get("section")),
+                        "view": "kit", "engine": "kit"},
+            "frame": {"curves": 0, "engine": "kit",
+                      "note": "kit draws the GB frame + title block (gb180)"},
+            "notes": notes,
+            "engine": "kit",
+            "kit": {
+                "size": result.get("size"),
+                "scale": result.get("scale"),
+                "errors": result.get("errors", 0),
+                "warnings": result.get("warnings", 0),
+                "passed": result.get("passed",
+                                     result.get("errors", 1) == 0),
+                "issues": result.get("issues", []),
+                "pdf": result.get("pdf"),
+                "dxf": result.get("dxf"),
+                "png": result.get("png"),
+                "audit_png": result.get("audit_png"),
+            },
+        }
+
     def cmd_drawing(args):
+        # engine: auto (default) -> kit when available, else NX internal; kit -> must use kit;
+        # nx -> always NX internal (the old behaviour).
+        engine = str(args.get("engine") or "auto").lower()
+        if engine in ("auto", "kit"):
+            try:
+                return cmd_drawing_kit(args)
+            except Exception as error:
+                if engine == "kit":
+                    raise
+                out("kit drawing unavailable, falling back to NX:", repr(error))
         part = display_part()
         # Assemblies open lightweight: without loading them the fallback layout has no bounding
         # box to fit the views to (and the views themselves come out half empty).
@@ -8346,6 +8728,43 @@ def main():
                 part = open_path(path)
                 state["part"] = part
                 entry["part"] = fix_text(part.Leaf)
+
+                # ---- kit engine: NX exports STEP, kit draws + audits the sheet.
+                # The NX sheet is left empty in this path, so the NX-side dimension and
+                # print steps below are skipped (they would operate on nothing).
+                batch_engine = str(args.get("engine") or "auto").lower()
+                if batch_engine in ("auto", "kit"):
+                    try:
+                        kit_result = cmd_drawing_kit({
+                            "size": size,
+                            "projection": args.get("projection") or "first",
+                            "views": views,
+                            "outDir": out_dir,
+                            "partName": args.get("partName"),
+                            "material": args.get("material"),
+                            "designer": args.get("designer"),
+                            "company": args.get("company"),
+                            "engine": "kit",
+                        })
+                        kit_info = kit_result.get("kit") or {}
+                        entry["engine"] = "kit"
+                        entry["sheet"] = kit_result.get("sheet")
+                        entry["kit"] = kit_info
+                        entry["pdf"] = kit_info.get("pdf")
+                        if kit_info.get("pdf") and os.path.exists(kit_info["pdf"]):
+                            entry["pdfBytes"] = os.path.getsize(kit_info["pdf"])
+                        entry["dimensions"] = 0
+                        if kit_info.get("errors"):
+                            entry["kitAuditErrors"] = kit_info["errors"]
+                        if kit_info.get("pdf"):
+                            rows.append(entry)
+                            continue
+                    except Exception as error:
+                        if batch_engine == "kit":
+                            raise
+                        out("batch kit unavailable for %s, falling back to NX: %r"
+                            % (entry.get("part"), error))
+
                 sheets = list(part.DraftingDrawingSheets)
                 # Reuse only a sheet of the size that was asked for.  A part that already
                 # carried an A4 sheet printed as A4 even though the batch asked for A3 (阀体1

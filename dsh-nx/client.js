@@ -829,6 +829,13 @@ window.__ModuleLoader__.load({
             const [asmSheetSize, setAsmSheetSize] = React.useState('A3');
             /** Whether the assembly drawing also carries an isometric view. */
             const [asmIso, setAsmIso] = React.useState(false);
+            /** 出图引擎：auto（kit 优先）/ kit / nx；选 kit 但未安装 → 跳转 kit 仓库 */
+            const [engine, setEngine] = React.useState(() => {
+                try {
+                    const saved = window.localStorage.getItem('dsh-nx.engine');
+                    return (saved === 'kit' || saved === 'nx') ? saved : 'auto';
+                } catch { return 'auto'; }
+            });
             /** BOM table options: header language and which columns to draw. */
             const [bomLang, setBomLang] = React.useState('zh');
             const [bomColumns, setBomColumns] = React.useState(BOM_DEFAULT_COLUMNS);
@@ -919,8 +926,45 @@ window.__ModuleLoader__.load({
                     base.language = bomLang;
                     base.columns = bomColumns.slice();
                 }
+                if (item.command === 'drawing' || item.command === 'batch_drawings') {
+                    base.engine = engine;
+                }
                 return base;
-            }, [partSheetSize, asmSheetSize, asmIso, bomLang, bomColumns]);
+            }, [partSheetSize, asmSheetSize, asmIso, bomLang, bomColumns, engine]);
+
+            /** 关闭当前 NX 后台会话（下次操作会重新启动，约 25 秒） */
+            const stopSession = React.useCallback(async () => {
+                setFailure(null);
+                setBusy('stop-session');
+                setBusySince(Date.now());
+                try {
+                    const response = await fetch(api('/dsh-nx/session/stop'), { method: 'POST' });
+                    const body = await response.json();
+                    if (!body || body.ok !== true) setFailure(String(body && body.error ? body.error : '关闭 NX 会话失败'));
+                }
+                catch (error) {
+                    setFailure(String(error && error.message ? error.message : error));
+                }
+                finally {
+                    setBusy('');
+                    setBusySince(0);
+                    await refresh(true);
+                }
+            }, [refresh]);
+
+            /** 选择出图引擎：选 kit 但未安装 → 打开 gb-drawing-kit 仓库并提示 */
+            const pickEngine = React.useCallback((id) => {
+                const kit = state && state.engines ? state.engines.kit : null;
+                const kitOk = Boolean(kit && kit.installed === true);
+                if (id === 'kit' && !kitOk) {
+                    try { window.open('https://github.com/zxc252257911-ui/gb-drawing-kit', '_blank', 'noopener'); } catch { /* popup blocked */ }
+                    setFailure('gb-drawing-kit 未安装（缺技能脚本或带 cadquery-ocp 的 Python）→ 已打开安装仓库：https://github.com/zxc252257911-ui/gb-drawing-kit');
+                    return;
+                }
+                setFailure(null);
+                setEngine(id);
+                try { window.localStorage.setItem('dsh-nx.engine', id); } catch { /* private mode */ }
+            }, [state]);
 
             const openPreview = React.useCallback(async (file) => {
                 setPreview({ name: file.name, loading: true });
@@ -983,6 +1027,7 @@ window.__ModuleLoader__.load({
             }, []);
 
             const bridge = state && state.bridge ? state.bridge : null;
+            const kitEngine = state && state.engines ? state.engines.kit : null;
             const probe = state && state.probe ? state.probe : null;
             const parts = probe && Array.isArray(probe.displayParts) ? probe.displayParts : [];
             const running = Boolean(bridge && bridge.running);
@@ -1094,7 +1139,15 @@ window.__ModuleLoader__.load({
                     }, '产物目录'),
                 ),
                 h('div', { style: css.card },
-                    h('div', { style: css.sectionTitle }, '会话'),
+                    h('div', { style: Object.assign({}, css.row, { marginBottom: 6 }) },
+                        h('span', { style: Object.assign({}, css.sectionTitle, { flex: 1, marginBottom: 0 }) }, '会话'),
+                        h('button', {
+                            style: (!running || busy) ? Object.assign({}, css.button, { opacity: 0.5 }) : css.button,
+                            title: '结束后台 NX 会话（下次操作会重新启动，约 25 秒）',
+                            disabled: !running || Boolean(busy),
+                            onClick: () => { void stopSession(); },
+                        }, '关闭 NX 会话'),
+                    ),
                     h('div', { style: Object.assign({}, css.row, { gap: 16 }) },
                         h('span', null, '进程 ', h('b', { style: css.mono }, bridge && bridge.pid ? String(bridge.pid) : '—')),
                         h('span', null, 'NX ', h('span', { style: css.mono }, shortPath(bridge && bridge.nxHome))),
@@ -1111,6 +1164,24 @@ window.__ModuleLoader__.load({
                     state && state.probeError
                         ? h('div', { style: Object.assign({}, css.row, { marginTop: 6, color: '#c34a3f' }) }, '取状态失败：' + state.probeError)
                         : null,
+                ),
+                h('div', { style: css.card },
+                    h('div', { style: Object.assign({}, css.sectionTitle, { marginBottom: 6 }) }, '出图引擎'),
+                    h('div', { style: Object.assign({}, css.row, { gap: 6 }) },
+                        [['auto', '自动（kit 优先）'], ['kit', 'kit（gb-drawing-kit）'], ['nx', 'NX 原生']].map((pair) =>
+                            h('button', {
+                                key: pair[0],
+                                style: engine === pair[0] ? css.chipOn : css.chipOff,
+                                title: pair[0] === 'kit' ? '用 gb-drawing-kit（OCP/STEP）出图；未安装会跳转到仓库' : pair[1],
+                                onClick: () => pickEngine(pair[0]),
+                            }, pair[1])),
+                    ),
+                    h('div', { style: Object.assign({}, css.dim, { fontSize: 11, marginTop: 4 }) },
+                        kitEngine
+                            ? (kitEngine.installed === true
+                                ? 'gb-drawing-kit：已安装（' + (kitEngine.scripts ? shortPath(kitEngine.scripts) : '') + '）'
+                                : 'gb-drawing-kit：未安装' + (kitEngine.reason ? '（' + kitEngine.reason + '）' : '') + ' — 选 kit 会打开安装仓库')
+                            : 'gb-drawing-kit：检测中…'),
                 ),
                 h('div', { style: css.card },
                     h('div', { style: css.sectionTitle }, '打开零件 / 图纸'),
