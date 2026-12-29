@@ -233,6 +233,28 @@ export function createNxTools(bridge) {
 
   // ---------------------------------------------------------------- documents
   tools.push(make({
+    name: 'nx_close',
+    description:
+      'Close parts loaded in the NX session (every finished part left loaded makes later ' +
+      'feature creation slower). Without `part` it closes every part except the active ' +
+      'displayed one; with a file path or leaf name it closes that part. A part with ' +
+      'unsaved changes is kept (reported in skipped) unless force is true.',
+    parameters: {
+      part: { type: 'string', description: 'file path or leaf name of the part to close; omit to close every non-active part' },
+      force: { type: 'boolean', description: 'also close parts with unsaved changes (they are discarded)' },
+    },
+    timeoutMs: 180_000,
+    run: (args) => call('close', { part: args.part, force: Boolean(args.force) }, 170_000),
+    render: (_args, value) => text(
+      `closed ${(value.closed ?? []).length}${value.closed?.length ? `: ${value.closed.join(', ')}` : ''}`,
+      value.skipped?.length ? `skipped (unsaved changes): ${value.skipped.join(', ')}` : '',
+      value.errors?.length ? `errors: ${value.errors.join(' | ')}` : '',
+      value.display ? `display ${value.display}` : 'no part displayed',
+      value.remaining?.length ? `remaining: ${value.remaining.join(', ')}` : 'no part loaded',
+    ),
+  }));
+
+  tools.push(make({
     name: 'nx_open',
     description:
       'Open a part into the background NX session and make it the active working part: ' +
@@ -480,6 +502,120 @@ export function createNxTools(bridge) {
       axisPoint: args.axisPoint,
     }, 360_000),
     render: (_args, value) => text(...featureLines(value)),
+  }));
+
+  tools.push(make({
+    name: 'nx_gear',
+    description:
+      'Build an involute cylindrical gear WITHOUT the NX GC Toolkit: the tooth profile is computed ' +
+      'in pure math (involute flanks + tip/root arcs) and turned into real NX geometry — closed studio ' +
+      'spline (or polyline) + extrude for spur, loft through rotated sections for helical / herringbone, ' +
+      'outer cylinder minus tooth-space solid for internal gears. Axis is +Z from the origin. ' +
+      'kind: external_spur (default) | external_helical | internal_spur | internal_helical | herringbone | rack | bevel_straight | bevel_helical | bevel_spiral | bevel_zerol | worm | worm_wheel. ' +
+      'Bevel gears (intersecting axes, Tredgold approximation): the equivalent spur gear (z_v = round(z/cos(delta))) is scaled along Z (module m(z)=m*z/z_big) and lofted through planar sections. ' +
+      'bevel_helical twists linearly; bevel_spiral follows a circular-arc tooth trace of mid-face spiral angle helixAngle (deg); bevel_zerol is the same arc with mid-face angle 0. ' +
+      'worm (crossed axes, ZA archimedean): transverse lobe section (axial trapezoid thickness p/2 + 2(r-rho)tan(alpha)) twisted along Z at 2*pi/lead; teeth = number of starts z1, q = diameter quotient (d1 = q*m), faceWidth = worm length. ' +
+      'worm_wheel: matching wheel for a ZA worm (same hand, 90 deg axes): teeth = z2, starts = z1, q = worm diameter quotient, helixAngle is derived = atan(z1/q); center distance (q*m + m*z2)/2. ' +
+      'envelope (default true): 滚刀展成 — the section at each z is the envelope of the ZA worm hob (worm tip lengthened by the clearance) under the meshing motion (worm turns phi, wheel turns phi*z1/z2); this is the true conjugate tooth surface and replaces the involute approximation. ' +
+      'envelope:false keeps the older approximation: a helical-gear crown + annular (toroidal) throat that clamps every tooth crest to a - sqrt(r_throat^2 - (z - b/2)^2), r_throat = worm root radius + clearance = r1 - ha: crest Ø d_a2 at the centre plane, d_e2 at the face edges (throat:false = plain helical wheel at standard addendum). ' +
+      'module is the NORMAL module (m_n); helical gears use transverse module m_t = m_n / cos(beta) ' +
+      'and transverse pressure angle atan(tan(alpha_n)/cos(beta)). Right-hand helix = +twist (CCW seen from +Z). ' +
+      'profileShift is the profile shift coefficient x; for internal gears outerDiameter is the rim outside diameter. ' +
+      'method "polyline" gives exact points (faceted, exact tip diameter), "spline" (default) gives smooth faces ' +
+      'with a small spline overshoot at tooth corners.',
+    parameters: {
+      kind: { type: 'string', description: 'external_spur (default) | external_helical | internal_spur | internal_helical | herringbone | rack | bevel_straight | bevel_helical | bevel_spiral | bevel_zerol | worm | worm_wheel' },
+      module: { type: 'number', required: true, description: 'normal module m_n, mm' },
+      teeth: { type: 'number', required: true, description: 'tooth count z (>= 3)' },
+      pressureAngle: { type: 'number', description: 'normal pressure angle, degrees (default 20)' },
+      helixAngle: { type: 'number', description: 'helix angle beta, degrees (default 0; required for helical / herringbone)' },
+      faceWidth: { type: 'number', description: 'face width, mm (default 20)' },
+      handedness: { type: 'string', description: 'right (default) | left' },
+      addendumFactor: { type: 'number', description: 'addendum coefficient ha* (default 1.0)' },
+      clearance: { type: 'number', description: 'clearance coefficient c* (default 0.25)' },
+      profileShift: { type: 'number', description: 'profile shift coefficient x (default 0)' },
+      rootFillet: { type: 'boolean', description: 'root Bezier transition (default true; fitted to the GC feature root fillet). false = plain radial connector to the base circle' },
+      outerDiameter: { type: 'number', description: 'internal gears only: rim outside diameter, mm (default root diameter + 5·module)' },
+      baseThickness: { type: 'number', description: 'rack only: solid base plate below the root line, mm (default = module)' },
+      coneAngle: { type: 'number', description: 'bevel gears: pitch cone angle delta, degrees (default 45)' },
+      faceFactor: { type: 'number', description: 'bevel gears: face width ratio b/R (default 0.3) when faceWidth is not given' },
+      q: { type: 'number', description: 'worm only: diameter quotient q = d1/m (default 10)' },
+      starts: { type: 'number', description: 'worm_wheel: number of worm starts z1 (default 1); worm itself uses teeth as z1' },
+      throat: { type: 'boolean', description: 'worm_wheel: annular (toroidal) throat shaving the raised crest of every tooth (default true); false = plain helical wheel at standard addendum' },
+      envelope: { type: 'boolean', description: 'worm_wheel: generate the tooth space as the envelope of the ZA worm hob (滚刀展成, default true); false = involute-style approximate crown' },
+      envelopePoints: { type: 'number', description: 'worm_wheel envelope: points per tooth pitch (default 48; total points = 30 * this)' },
+      envelopeSteps: { type: 'number', description: 'worm_wheel envelope: worm rotation samples per cycle (default 240)' },
+      nSide: { type: 'number', description: 'involute samples per flank (default 8)' },
+      nTip: { type: 'number', description: 'tip arc samples (default 2)' },
+      nRoot: { type: 'number', description: 'root arc samples (default 3)' },
+      sections: { type: 'number', description: 'loft sections across the face for helical kinds (default 9)' },
+      twist: { type: 'number', description: 'optional total twist over the face width in degrees (+ right-hand, - left-hand); overrides handedness' },
+      method: { type: 'string', description: 'auto (default: spline, polyline fallback) | spline | polyline' },
+    },
+    timeoutMs: 700_000,
+    run: (args) => call('gear', {
+      kind: args.kind,
+      module: args.module,
+      teeth: args.teeth,
+      pressureAngle: args.pressureAngle,
+      helixAngle: args.helixAngle,
+      faceWidth: args.faceWidth,
+      handedness: args.handedness,
+      addendumFactor: args.addendumFactor,
+      clearance: args.clearance,
+      profileShift: args.profileShift,
+      rootFillet: args.rootFillet,
+      outerDiameter: args.outerDiameter,
+      baseThickness: args.baseThickness,
+      coneAngle: args.coneAngle,
+      faceFactor: args.faceFactor,
+      q: args.q,
+      starts: args.starts,
+      throat: args.throat,
+      envelope: args.envelope,
+      envelopePoints: args.envelopePoints,
+      envelopeSteps: args.envelopeSteps,
+      nSide: args.nSide,
+      nTip: args.nTip,
+      nRoot: args.nRoot,
+      sections: args.sections,
+      twist: args.twist,
+      method: args.method,
+    }, 660_000),
+    render: (_args, value) => value.kind === 'worm'
+      ? text(
+        `worm  m${round(value.module, 4)} × z1=${value.starts} q${round(value.q, 3)}  ` +
+          `(pitch Ø${round(value.pitchDiameter, 3)}, tip Ø${round(value.tipDiameter, 3)}, root Ø${round(value.rootDiameter, 3)})`,
+        `length ${round(value.length, 3)} mm · axial pitch ${round(value.pitch, 3)} · lead ${round(value.lead, 3)} · lead angle ${round(value.leadAngle, 2)}° · ` +
+          `${value.profilePoints} profile points (${value.curveMethod}) · ${value.sections} section(s)`,
+        ...measureLines(value.measure),
+      )
+      : value.kind === 'rack'
+      ? text(
+        `rack  m${round(value.module, 4)} × z${value.teeth}  ` +
+          `(pitch ${round(value.pitch, 3)} mm, length ${round(value.length, 3)} mm, height ${round(value.height, 3)} mm)`,
+        `tip width ${round(value.tipWidth, 3)} · root width ${round(value.rootWidth, 3)} · base ${round(value.baseThickness, 3)} mm · ` +
+          `${value.profilePoints} profile points (${value.curveMethod})`,
+        ...measureLines(value.measure),
+      )
+      : text(
+        `${value.kind}  m${round(value.module, 4)} × z${value.teeth}  ` +
+          `(pitch Ø${round(value.pitchDiameter, 3)}, tip Ø${round(value.tipDiameter, 3)}, root Ø${round(value.rootDiameter, 3)})`,
+        `face ${round(value.faceWidth, 3)} mm · twist ${round(value.twistDeg, 3)}° · ` +
+          `${value.profilePoints} profile points (${value.curveMethod}) · ${value.sections} section(s)`,
+        value.coneAngle !== undefined
+          ? `bevel: coneAngle ${round(value.coneAngle, 2)}° · cone distance ${round(value.coneDistance, 2)} mm · ` +
+            `equivalent teeth ${value.equivalentTeeth} (Tredgold)`
+          : '',
+        value.kind === 'worm_wheel'
+          ? `worm wheel: z1=${value.starts} q=${value.q} · center distance ${round(value.centerDistance, 3)} mm · ` +
+            `helix ${round(value.helixAngle, 3)}° · throat radius ${round(value.throatRadius, 3)} mm · ` +
+            `throat Ø${round(value.tipDiameter, 2)} / outer Ø${round(value.outerDiameter, 2)}` +
+            `${value.throat ? ' (annular throat)' : ' (no throat cut)'}` +
+            `${value.envelope === undefined ? '' : value.envelope ? ' · hob-generated (envelope)' : ' · approximate crown'}`
+          : '',
+        ...measureLines(value.measure),
+      ),
   }));
 
   tools.push(make({
@@ -2069,8 +2205,9 @@ export function createNxTools(bridge) {
   tools.push(make({
     name: 'nx_assembly_clearance',
     description:
-      'Gap matrix over the components of the active assembly: NX exposes no interference query, so every ' +
-      'component pair is measured with the minimum distance (mm). Pairs below tolerance are reported as ' +
+      'Gap matrix over the components of the active assembly: every component pair gets the minimum ' +
+      'distance (mm) and a UF_MODL_check_interference verdict (interference = solids overlap, ' +
+      'touching = coincident faces, clearance = apart). Pairs below tolerance also count as ' +
       'interference; pass threshold to only list pairs closer than that.',
     parameters: {
       components: {

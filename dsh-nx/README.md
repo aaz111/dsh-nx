@@ -2,7 +2,7 @@
 
 **Siemens NX 插件 · DeepSeek Harness 侧栏工作台**
 
-**当前版本：1.2.101** · npm 包名 `@aaz111/dsh-nx`
+**当前版本：1.3.6** · npm 包名 `@aaz111/dsh-nx`
 
 ![npm](https://img.shields.io/npm/v/@aaz111/dsh-nx.svg)
 [![dsh.so install · dsh 0.2.1-rc.5](https://cdn.dsh.so/badge/install/dsh-nx-3@0.2.1-rc.5.svg)](https://www.dsh.so/artifact/dsh-nx-3/?ref=badge-install)
@@ -20,9 +20,10 @@
 
 | 类别 | 工具 | 说明 |
 |---|---|---|
-| **会话管理** | `nx_status` `nx_session` `nx_open` `nx_new` `nx_info` `nx_save` | 查看/启动/重启 NX 会话，打开 .prt/.step/.iges，新建零件，查看信息，保存 |
+| **会话管理** | `nx_status` `nx_session` `nx_open` `nx_new` `nx_close` `nx_info` `nx_save` | 查看/启动/重启 NX 会话，打开 .prt/.step/.iges，新建零件，关闭已加载零件（清理后更快），查看信息，保存 |
 | **测量** | `nx_measure` `nx_faces` | 体积、面积、质量、包围盒、质心；面列表（面积 + 中心点） |
 | **实体建模** | `nx_primitive` `nx_extrude` `nx_revolve` `nx_polygon` | 长方体/圆柱/圆锥/球体，拉伸轮廓，旋转轮廓 |
+| **齿轮建模** | `nx_gear` | **不依赖 GC 工具箱**的渐开线圆柱齿轮：外直齿 / 外斜齿 / 内直齿 / 内斜齿 / 人字齿（渐开线数学齿廓 + 样条拉伸/放样/布尔） |
 | **曲线曲面** | `nx_curve` `nx_surface` | 直线/圆弧/圆/样条曲线；通过截面放样、网格曲面、拉伸曲面 |
 | **基准与草图** | `nx_datum` `nx_sketch` | 基准平面/轴/点；矩形/圆/直线/多段线草图（自动约束），可直接拉伸/切除 |
 | **布尔与细化** | `nx_boolean` `nx_fillet` `nx_chamfer` `nx_hole` `nx_thread` `nx_shell` | 合并/切除/相交，圆角，倒角，真实 NX 孔特征，内螺纹（符号+详细），抽壳 |
@@ -33,7 +34,7 @@
 | **格式导出** | `nx_export` | STEP / IGES / STL（等待 NX 异步翻译器完成） |
 | **装配** | `nx_assembly_add/move/fix/mate/list/gap` | 插入组件、定位、约束、最小间隙检查 |
 | **组件操作** | `nx_component_pattern` `nx_component_op` `nx_explode` | 组件阵列、替换/抑制/删除、爆炸图（真实位移，可还原） |
-| **装配清单** | `nx_assembly_bom` `nx_assembly_clearance` | 按零件号汇总 BOM（数量/体积/质量，可导 CSV），逐对间隙矩阵（`touching` 贴合与 `interference` 干涉分开，干涉靠共享体积判定） |
+| **装配清单** | `nx_assembly_bom` `nx_assembly_clearance` | 按零件号汇总 BOM（数量/体积/质量，可导 CSV），逐对间隙矩阵（`interference` 干涉 / `touching` 贴合 / `clearance` 间隙由 NX 内核 `UF_MODL_check_interference` 判定，并给出最小距离） |
 | **图层与引用集** | `nx_layers` `nx_refset` | 图层状态管理，移动实体到图层；引用集列表/创建/删除 |
 | **有限元** | `nx_fea_spec` `nx_fea_solve` `nx_fea_solid` | NX Nastran 悬臂梁快速校核（SOL 101）；真实几何 FE（体素/铺面网格，力/压力/力矩/重力/离心，静力/模态，挠度 + Von Mises 云图） |
 | **曲面闭环** | `nx_surface_sew` `nx_thicken` `nx_surface_trim_extend` `nx_surface_nside` | 曲面缝合、加厚成实体、修剪延伸、N 边补面 |
@@ -90,7 +91,7 @@ pnpm add file:<解压目录>/dsh-nx
 > npm 上的 `dsh-nx` 是另一个作者的包，与本项目无关。GitHub 仓库仍是
 > [github.com/aaz111/dsh-nx](https://github.com/aaz111/dsh-nx)。
 
-**DSH 版本支持**：`engines.dsh` 为 `>=0.1.0-rc.7`；`@deepseek-ai/dsh-tools` 的 peer 覆盖 0.0.x / 0.1.x / 0.2.x，并单列 `>=0.2.2-rc.1 <0.3.0-0` 一档以容纳 0.2.2-rc.* 这类预发布。DSH 判定插件兼容性时**优先看 `engines.dsh`，有它时 peer 不参与**；插件市场卡片会把两条取交集，因此 `dsh-tools` peer 的上界决定卡片是否标红。若卡片仍显示红色但 `engines.dsh` 已满足，可直接从 GitHub 安装，或用 `dsh plugin allow-version @aaz111/dsh-nx@1.2.101 <运行时版本>` 放行该精确版本对。
+**DSH 版本支持**：`engines.dsh` 为 `>=0.1.0-rc.7`；`@deepseek-ai/dsh-tools` 的 peer 覆盖 0.0.x / 0.1.x / 0.2.x，并单列 `>=0.2.2-rc.1 <0.3.0-0` 一档以容纳 0.2.2-rc.* 这类预发布。DSH 判定插件兼容性时**优先看 `engines.dsh`，有它时 peer 不参与**；插件市场卡片会把两条取交集，因此 `dsh-tools` peer 的上界决定卡片是否标红。若卡片仍显示红色但 `engines.dsh` 已满足，可直接从 GitHub 安装，或用 `dsh plugin allow-version @aaz111/dsh-nx@1.3.6 <运行时版本>` 放行该精确版本对。
 
 **前提**：本地已安装 Siemens NX。安装路径由 `nxHome` 配置项或 `UGII_BASE_DIR` 环境变量指定；两者都不给时自动探测：先校验 `UGII_BASE_DIR` 确实是 NX 根，再扫常见 Siemens 目录及其两层子目录，最后扫所有存在盘符根（A:–Z:）的一层子目录，取第一个带 `NXBIN\run_journal.exe` 的目录。FE 工具额外需要 `simulation` / `nastran` 许可证。
 
@@ -105,6 +106,7 @@ nx_new             # 新建 mm 零件
 nx_measure         # 测量体积/面积/质量/包围盒
 nx_primitive       # 创建基本体
 nx_extrude         # 拉伸轮廓
+nx_gear            # 无 GC 渐开线齿轮（直齿/斜齿/内齿/人字齿）
 nx_boolean         # 布尔运算
 nx_export          # 导出 STEP/IGES/STL
 nx_drawing         # 创建图纸（自动投影视图）
@@ -131,6 +133,8 @@ nx_pattern_feature # 特征阵列
 nx_csys            # 基准坐标系
 nx_python          # 执行 NXOpen Python 代码
 ```
+
+> **性能提示**：NX 会话里每个仍是加载状态的零件都会让之后的特征创建变慢（实测连续建 12 件后 P1 直齿从 0.38 s 慢到 1.7 s，清理后回落 0.32 s）。一批零件做完后用 `nx_close`（无参数关闭除当前显示件外的所有零件；有未保存改动的跳过，`force=true` 才强制关）清理；会话卡住或状态累积过多时 `nx_session action=restart` 最彻底。同一 bridge 根目录只允许一个 NX worker（`worker.lock` 独占锁），重启不会留下并行响应请求的旧进程。
 
 ### 2.3 侧栏面板
 
@@ -281,6 +285,65 @@ kit 只提供画布、HLR 和审图。
 
 **注意**：走 kit 时 NX 里**不建图纸视图**（`nx_info` 看不到 sheet），`nx_dimension` / `nx_pdf` 对这次出图不适用（kit 自己出 PDF）。切回 `engine: nx` 才有 NX 图纸。
 
+### 2.10 渐开线齿轮 `nx_gear`（不依赖 GC 工具箱）
+
+`nx_gear` 用纯 NXOpen 几何生成渐开线圆柱齿轮，不调用 `GCToolsFeatureCollection` / `CylinderGearBuilder`，因此不需要 NX 的 GC 工具箱：
+
+```
+nx_gear kind=external_spur module=2 teeth=20 faceWidth=20
+nx_gear kind=external_helical module=2 teeth=20 helixAngle=15 faceWidth=25 handedness=right
+nx_gear kind=internal_spur module=2 teeth=40 faceWidth=20 outerDiameter=100
+nx_gear kind=herringbone module=2 teeth=24 helixAngle=20 faceWidth=30
+nx_gear kind=external_spur module=2 teeth=20 profileShift=0.5 method=polyline
+nx_gear kind=rack module=2 teeth=16 faceWidth=20 baseThickness=2
+nx_gear kind=bevel_spiral module=2.5 teeth=20 coneAngle=45 faceFactor=0.3 helixAngle=35
+nx_gear kind=bevel_zerol module=2.5 teeth=20 coneAngle=45 faceFactor=0.3
+nx_gear kind=worm module=2 teeth=1 q=10 faceWidth=40
+nx_gear kind=worm_wheel module=2 teeth=30 starts=1 q=10 faceWidth=20
+nx_gear kind=worm_wheel module=2 teeth=30 starts=1 q=10 faceWidth=20 envelope=false
+```
+
+| 参数 | 说明 |
+|---|---|
+| `kind` | `external_spur`（默认）/ `external_helical` / `internal_spur` / `internal_helical` / `herringbone` / `rack`（直廓齿条）/ `bevel_straight` / `bevel_helical` / `bevel_spiral` / `bevel_zerol`（锥齿轮，相交轴）/ `worm`（蜗杆）/ `worm_wheel`（配套蜗轮，交错轴） |
+| `module` / `teeth` | 法向模数 m_n、齿数 z（≥3），必填 |
+| `pressureAngle` / `helixAngle` | 法向压力角（默认 20°）、螺旋角（斜齿/人字齿必填） |
+| `faceWidth` | 齿宽（默认 20 mm） |
+| `handedness` | `right`（右旋，+扭转）/ `left`；`twist` 可直接给全齿宽总扭转角（度） |
+| `addendumFactor` / `clearance` / `profileShift` | ha*（1.0）/ c*（0.25）/ 变位系数 x（0） |
+| `rootFillet` | 外齿轮齿根 Bezier 过渡（默认 true，按 GC 特征齿根圆角拟合）；false = 径向直连到基圆 |
+| `outerDiameter` | 内齿圈外径（默认 齿根圆直径 + 5·m） |
+| `baseThickness` | 齿条底板厚度（默认 = m）：根线 y = −(ha*+c*)·m 以下为实心底板，齿顶线 y = +ha*·m |
+| `coneAngle` | 锥齿轮分锥角 δ（度，默认 45；δ<90）。相交轴配对时两轮 δ 之和 = 轴交角（如 45+45=90°） |
+| `faceFactor` | 锥齿轮齿宽系数 b/R（默认 0.3）；给 `faceWidth` 时直接取齿宽 b |
+| `q` | 蜗杆直径系数 q = d1/m（默认 10），分度圆 d1 = q·m |
+| `starts` | 蜗轮：配对蜗杆头数 z1（默认 1）；蜗杆自身用 `teeth` 当头数 |
+| `throat` | 蜗轮：是否切出喉部（默认 true：毛坯齿顶先抬高 1 个模数到 Ø68，按**圆环体（环面）喉部**削每个齿顶——中面齿顶 Ø64、两侧 Ø68）；false = 普通斜齿圆柱 Ø64 |
+| `envelope` | 蜗轮：**滚刀展成包络**（默认 true）——以 ZA 蜗杆（齿顶加间隙）为滚刀，按啮合运动 `ψ=φ·z1/z2` 求每截面扫掠包络，得到与蜗杆共轭的真实齿面；false = 旧的斜齿圆柱近似（involute 齿冠 + 环面喉部） |
+| `envelopePoints` / `envelopeSteps` | 展成：每个齿距采样点数（默认 48 → 30 齿共 1440 点/截面）/ 蜗杆一转的 φ 采样步数（默认 240，收敛误差 <0.004 mm） |
+| `nSide` / `nTip` / `nRoot` | 渐开线每侧采样（8）/ 齿顶弧（2）/ 齿根弧（3） |
+| `sections` | 斜齿/人字齿放样截面数（9） |
+| `method` | `auto`（默认：样条，失败回退折线）/ `spline` / `polyline`（折线：齿顶圆精确、面为小平面） |
+
+实现：`python/gear_geom.py`（纯数学：渐开线齿廓、斜齿端面参数 m_t = m_n/cosβ、α_t = atan(tanα_n/cosβ)、扭转率 tanβ/r）→ `python/gear_nx.py`（NXOpen：闭合周期样条或折线 → 拉伸 / 旋转截面放样 / 布尔）。
+
+- 外直齿：齿廓拉伸；外斜齿：沿齿宽逐截面旋转 θ(z)=z·tanβ/r 的放样实体；人字齿：两段反向斜齿放样布尔合并；内齿：外圆柱减齿槽体。
+- 齿根过渡：默认 `rootFillet` 为三次 Bezier 过渡（对 GC 特征齿根圆角拟合，m2 z20 与 GC 截面逐点对比：齿侧/齿顶偏差 ≤0.006 mm、齿根区最大 0.135 mm、均方根 0.021 mm）；`rootFillet: false` 为径向直连到基圆（齿根角点处偏差最大 1.28 mm）。
+- **样条平滑（消除「锯齿」波纹）**：截面样条前对轮廓做**等弧长重采样**（`gear_geom.resample_closed`，默认间距 0.15 mm → 每截面 ~1500–2000 点），并加密放样截面（斜齿/内斜齿/人字齿 9、锥齿轮 9（弧齿 11）、蜗轮展成 17、蜗杆 52）。原做法直接对稀疏且不等距的采样点（齿侧 8 点、齿顶 2 点、根弧 3 点）做周期三次样条插值，节点疏密不均 + 角点造成过冲/振铃：实测 P1 直齿样条对解析齿形最大偏差 0.105 mm、波纹 0.071 mm；等弧长重采样后 0.021 mm / 0.018 mm（STEP 曲线逐点评估），齿顶过冲消除（bbox 44.14→44.00），锥齿轮 bbox 55.17→55.00、体积 10561.3（解析 10562）；C4 展成蜗轮截面偏差 rms 0.021→0.015、max 0.124→0.073。`method:"polyline"` 不重采样（保持精确折线）；齿条始终折线；蜗杆由折线截面改为等弧长重采样样条（齿顶弧 24 点基础上平滑，无 V 形凹陷）。
+- **两种光滑化路线（A/B 实测）**：① **最小二乘极点 ByPoles 样条**（`_FIT=True`，截面按等弧长 0.4 mm 拟合成少量极点、周期三次 B 样条，`gear_geom.fit_closed_bspline` + `gear_nx._spline_closed_poles`）：无插值振铃、控制点少——P1 0.9–2 s、C4 展成 15.4 s（干净会话；同一会话连续构建会慢到 ~70 s），C4 rmax 34.09；② **分段截面 `method:"multi"`**（默认用于渐开线/锥齿家族：外直/外斜/内直/内斜/人字/交错轴斜齿/锥齿轮）：在尖角处把轮廓拆成多段（直线/圆弧/每段齿侧样条），多段拼成闭合截面（`_multi_section`），无单条样条穿过尖角——P1 0.4–2 s、P3 4–8 s、P5 3.6 s、B1 20 s；bbox 精确（P1 44.00、P2 84.00、B 55.00）、P1 STEP 曲线 max 误差 0.022 mm；但复杂轮廓（展成蜗轮）较慢（41.7 s）且端部过冲更大（bbox 68.25）。`method` 可选：`auto`（默认，按规则自动）/ `multi`（分段）/ `fit`（ByPoles 极点拟合）/ `spline`（过点插值）/ `polyline`（折线）。两套整批对照已生成：`E:\GRAPH\nx_work\gears_20261228\类别验证_fit\`（全部 fit）与 `类别验证_multi\`（全部 multi），对照表见同目录 `方案A_fit_vs_方案B_multi_对照.md`。`auto` 默认分工：除蜗轮（fit，ByPoles）外全部用 `multi`（含蜗杆：蜗杆轮廓只有 4 个尖角 → 4 段光滑样条，截面 `ceil(turns*10)+1`=65，实测 5.1 s、bbox 24.07×24.07×40、STL rmax 12.045）；蜗轮 fit 尖角倒圆 R0.42（`_CORNER_R*1.4`），C4 15.1 s、68.08×68.07×18。全部 16 件已按此重建（P1–P8、B1–B4、C1–C4）。
+- 样条面在齿顶/齿根角点略圆滑（齿顶圆约 +0.14 mm，如 44 → 44.14），体积偏差 <0.1%；要精确齿顶圆用 `method: "polyline"`（齿廓面积×齿宽与 GC 体积差 ≤0.2%）。
+- **截面样条去点（2026-12-29 提速）**：`method:"multi"` 分段样条在创建 NX 前对每段做 RDP 简化（`gear_geom.simplify_open`，弦高容差 0.01 mm，`gear_nx._PIECE_TOL`），NX 过点样条的点数降到原先的 46%（蜗杆 248→116）～78%（渐开线族）；蜗杆构建同会话 A/B 4.58/5.18 → 2.51/2.89 s，体积 12666.3546→12666.3451（−0.00007%）、bbox 差 <1e-6 mm；其它齿轮体积变化 ≤0.006%（内齿、蜗轮不变）。`fit`/`polyline` 路径不受影响。
+- **样条创建走 UF API（2026-12-29 提速）**：`gear_nx._uf_spline` 用 `UFSession.Curve.CreateSplineThruPts` 直接建插值样条（不再逐点建 NX Point、不再提交样条特征）：12 点样条约 4.2 ms → 0.04 ms。`_open_spline`（multi 分段）与 `_spline_closed_poles`（蜗轮 ByPoles 曲线按每极点 4 点采样后重建，首点重复+端点斜率保持周期切线）都改走它；12 件整批 117.0 → 26.0 s（4.5×），体积漂移 ≤0.006%，bbox 仅 C2 蜗轮 X 向由 68.065 变 67.999（ByPoles 过冲消失、更贴采样多边形）。要点：`SlopeType`/`CrvatrType` 必须用 `-1`（0 会被当 AUTO 报 Illegal Spline data）；周期样条（periodicity=1）的 UF 参数校验在 2512 上不稳定，闭曲线改用首点重复的非周期插值。
+- **齿条（`kind: "rack"`）**：直廓齿条（直线齿侧、压力角 α、齿顶/齿根平顶），齿顶线 y=+ha*·m、根线 y=−(ha*+c*)·m、底板厚 `baseThickness`（默认 m），p=πm、L=z·p、齿厚 πm/2+2x·m·tanα；齿条全为直线段，固定用折线截面（样条会在长直边过冲）；无齿根圆角。
+- **锥齿轮（`kind: "bevel_straight" | "bevel_helical"`，相交轴）**：非 GC 的 Tredgold 近似——当量齿数 `z_v = round(z/cosδ)` 的渐开线齿形，沿轴线用等比缩小模数的平面截面放样（`m(z)=m·z/z_big`，z 从大端 `R·cosδ` 到小端 `(R−b)/R`）；大端 d=m·z、R=r/sinδ、b=Φ_R·R，齿顶 Ø=d+2ha·cosδ、齿根 Ø=d−2hf·cosδ；斜齿锥齿轮再按 `ψ=tanβ·b/r_mid` 逐截面扭转。属近似（非球面渐开线/展成齿面），样条齿顶约 +0.8 mm；`method:"polyline"` 可去掉过冲（面为小平面）。
+- **弧齿 / 零度弧齿锥齿轮（`bevel_spiral` / `bevel_zerol`）**：在锥齿轮平面截面放样基础上，按圆弧齿线（半径 ρ = R−b/2）逐截面旋转：`β(s)=hand·(β_m+(s−s_m)/ρ)`、`φ=∫tan β(s)/(s·sinδ) ds`（沿锥距 s，大端→小端）；`helixAngle` 为齿宽中点螺旋角 β_m（弧齿必填，如 35°；零度弧齿 β_m=0，中段弯曲、两端净扭角≈0）。右旋为正、左旋镜像。
+- **蜗杆（`kind: "worm"`，交错轴）**：ZA 阿基米德蜗杆近似——横截面单齿瓣（轴向齿厚 `t(ρ)=πm/2+2(r−ρ)tanα`，横截面半角 `π·t/p`），沿轴按 `θ(z)=2π·z/lead` 扭转放样（`lead=z1·πm`）；`teeth` = 头数 z1（≥1），`q` = 直径系数，`faceWidth` = 蜗杆长度（默认 40）。横截面齿顶弧宽（±48°）需 24 等分，且**强制用折线截面**（样条穿过稀疏齿顶点会在齿顶中间凹成 V 形）。m2 z1=1 q10 L40：导程 6.283、导程角 5.711°、齿顶 Ø24、齿根 Ø15、体积 12637.9 mm³（解析截面 317.01 mm²×40 ≈ 12680，−0.34%）、bbox 24.09×24.09×40、80 点/截面。
+- **配套蜗轮（`kind: "worm_wheel"`，交错轴 90°）**：与 ZA 蜗杆配对。端面模数 m、齿数 z2=`teeth`、`d1=q·m`、`d2=m·z2`、中心距 `a=(d1+d2)/2`、`β2 = 蜗杆导程角 atan(z1/q)`（同旋向）。
+  - **滚刀展成包络（`envelope: true`，默认）**：滚刀 = ZA 蜗杆齿顶加间隙（`r_a_hob = r + (ha+c)·m = 12.5`，`r_f_hob = r − (ha+c)·m = 7.5`）；蜗杆转 φ 时蜗轮转 `ψ=φ·z1/z2`，在固定平面 Z=z 内滚刀截面（由螺旋面参数方程 `α=π−asin(d/ρ), X=(α−ψ_profile−φ)/k, Y=a+ρ·cos α`）平移 `−φ/k` 并绕轮轴转 `−ψ`；轮齿 = 毛坯（喉部圆环面齿顶：中面 Ø64、两端 Ø68）减去该扫掠并集。截面取径向最外材料半径 `r(θ)`：未切为 `r_tip(z)`，被切则在 `[r_f2, r_tip]` 二分求边界（移除区沿射线单调）；一个啮合周期（φ=0..2π）只切一个齿距（12°），按 30 齿旋转对称复制 → 1440 点/截面、13 截面样条放样。得到**与蜗杆共轭的齿面**（不再是假设的渐开线圆柱齿形）。
+  - **旧近似（`envelope: false`）**：斜齿圆柱（`m_n=m·cosβ2`、`α_n=atan(tanα·cosβ2)`、齿宽扭转 `tanβ2·b/r2`）+ `raise_crest` 抬高齿顶 + 环面喉部 `clamp_radius`（`r_tip(z)=a−√(r_throat²−(z−b/2)²)`，`r_throat=r_f1+c·m=r1−ha=8.0`）。
+  - 实测（m2 z2=30 q10 z1=1，b=20）：d2=60、a=40、β2=5.711°；展成后 **体积 61781.6 mm³**、bbox 68.33×68.37×20、13 截面 × 1440 点；中面（z=10）齿根 27.50、齿顶 32.00 = 喉圆 Ø64，节圆齿厚 **3.142 mm = πm/2**（与滚刀节圆齿厚共轭），截面积 2814 mm²；端面（z=0）仅能切到 r=32.54（滚刀外径 √(12.5²−10²) 限制），外径 Ø68 保留、成浅槽（30 个，齿不全，因 b=20 > 0.75·d_a1=18 推荐有效齿宽）；齿顶扭转 ≈ +3.9°（右旋 ✓）；纯 Python 截面梯形积分 61817.1 vs NX 实测 61781.6（−0.06%）；STL 切片 vs 展成截面 rms 0.021–0.050 mm（样条圆角/网格离散）。预览 `E:\\GRAPH\\nx_work\\gears_20261228\\类别验证\\C4_worm_wheel_envelope.png`、`C4_worm_wheel_slices.png`。
+- 啮合（`EngageGear`）、准双曲面锥齿轮不在 `nx_gear` 范围（需自建或用旧版 DLL；参见 `E:\\GRAPH\\nx_work\\gears_20261228\\无GC渐开线齿轮验证记录.md`）。
+
 ---
 
 ## 三、安全说明
@@ -327,6 +390,7 @@ kit 只提供画布、HLR 和审图。
 
 | 版本 | 日期 | 主要内容 |
 |---|---|---|
+| 1.3.6 | 2026-12-29 | 新增无 GC 工具箱齿轮建模 nx_gear（渐开线/斜齿/内齿/人字齿/齿条/锥齿/蜗杆/展成蜗轮 12 类）；新增 nx_close 会话零件清理；性能优化（NX worker 单实例锁、齿轮截面 RDP 去点、UF 样条创建，12 件整批 117.0→26.0 s）；修复装配间隙检查的干涉判定（改用 UF_MODL_check_interference，甘蔗收割机装配查出 2 对干涉）；共 6 项新增/修复 |
 | 1.2.101 | 2026-12-26 | 新增 gb-drawing-kit 出图引擎（规则驱动的视图/剖视/局部放大/标注/审图）；阶段 37~72 制图规则与修复（螺纹简化画法、半剖/局部剖、装配图与球标、补全标注、孔组明细表、A4H 小图幅、阀体内螺纹区间与剖面环修复等），共 101 项新增/修复 |
 | 1.1.4 | 2026-12-07 | 图纸安全、明细表与保存证据，11 项实机验证修复 |
 | 1.0.10 | 2026-11-26 | 首个以 `@aaz111/dsh-nx` 发布到 npm 的版本 |

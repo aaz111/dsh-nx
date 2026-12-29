@@ -2,6 +2,68 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循语义化版本。
 
+## [1.3.6] - 2026-12-29
+
+### 修复 · 装配间隙检查的干涉判定（2026-12-29）
+
+- 根因：`cmd_assembly_clearance` 的 `pair_overlap_volume` 调 `occurrence.Copy()` —— `FindOccurrence` 返回的是 `NXOpen.Body`，没有 Copy 方法；异常被吞后永远返回 None → 所有距离 0 的配对都被判 `touching`，真正的重叠从不显示为 `interference`。
+- 修复：改用 NX 内核 `UF_MODL_check_interference`（`NXOpen.UF.UFSession.Modeling.CheckInterference`：1=干涉 / 2=无 / 3=接触（重合面）），对每个组件对都调用（36 组件 630 对约 0.1 s），按 UF 结果给 `relation`；最小距离仍照旧给出。工具描述与 README 同步更新。
+- 实测（小型甘蔗收割机_装配.prt，36 组件 / 45 体 / 630 对）：修复前 `25 touching + 605 clearance + 0 interference`；修复后 **`2 interference`（STEERING↔SEAT、CHUTE↔BASKET）+ `20 touching` + `608 clearance`**。
+- 另发现：会话内状态可能不同于磁盘文件（该装配早期会话里 STEERING 在 X=-130，磁盘文件为 -170）——重启后重新打开才与文件一致，报告以磁盘文件为准。
+
+### 性能 · 样条创建改走 UF API、蜗轮 ByPoles 曲线采样重建（2026-12-29 深夜）
+
+- **`gear_nx._uf_spline`**：用 UF `UF_CURVE_create_spline_thru_pts`（Python 里是 `UFSession.Curve.CreateSplineThruPts`）代替 `StudioSplineBuilderEx` 逐点建 NX Point + 提交样条特征。12 点样条 4.2 ms → 0.04 ms（含 Python 侧结构体），且不再往特征树塞节点。要点：`SlopeType`/`CrvatrType` 必须用 `-1`（`UF_CURVE_SLOPE_NONE` / `UF_CURVE_CRVATR_NONE`），0 会被当作 AUTO 并报 `Illegal Spline data`；周期（`periodicity=1`）在 2512 上参数校验不稳定（同参数时成时败），所以闭曲线用「首点重复 + 端点斜率 = 周期切线」的非周期插值。
+- **`_open_spline`（`method:"multi"` 分段路径）** 改走 `_uf_spline`（异常回退 StudioSpline）：渐开线族 / 锥齿 / 蜗杆全部受益。
+- **`_spline_closed_poles`**：ByPoles 周期 B 样条（数百~千级极点）先由 `gear_geom.sample_closed_bspline` 每极点 4 点采样，再由 UF 插值样条重建（均匀参数）。910 极点的 13 个蜗轮截面 10.5 s → 0.14 s。踩坑：闭曲线用弦长参数会让蜗轮体积 +0.14%、loft 慢 20 倍（`_uf_spline(uniform=True)` 已避开）。
+- 12 件整批（同为新会话首跑）**117.012 → 26.008 s（4.5×）**：P1 0.425、P2 0.927、P3 0.214、P4 1.000、P5 2.514、P7 0.046、B1 0.847、B2 1.091、B3 1.297、C1 0.506、C2 8.315、C3 8.826 s。体积漂移 ≤0.006%；bbox 除 C2 的 X 向 68.065→67.999（ByPoles 的过冲消失，新曲线更贴采样多边形）外全部一致。`method:"fit"` / `"spline"` 的 P1（24687.75 / 24688.35）照常。
+- 其它路径实测（100×80×20 块）：measure 0.10 s、STL 0.15 s、STEP 16.9 s（NX 翻译器固有）、nx_drawing（nx 引擎）0.68 s；nx_fea_solid（h=5, 1280 element）24.4 s 里 Nastran 20.5 s；kit 引擎本机未安装（gb-drawing-kit skills 目录不存在），未测——这些是 NX/外部求解器开销，未改。
+
+### 性能 · NX 会话与齿轮建模提速（2026-12-29）
+
+- **同一 bridge 根目录只允许一个 NX worker**（`nxworker.py` 的 `main()`）：启动时用 `msvcrt.locking` 对 `worker.lock` 加独占字节锁，抢不到锁的进程直接退出、不写 ready.json。修掉重启后残留两个 worker 同时处理同一 `req/*.json` 的问题（bridge.log 里同一 request id 被处理两次；一次探针的两轮计时 41.6 ms vs 181.2 ms 就是两个进程各做一遍）。修复后重启无重复请求、`run_journal` 只剩一个。
+- **新增 `nx_close` 工具 / `close` worker 命令**：加载过的零件越多，后续特征创建越慢（同一会话连续建 12 件后 P1 直齿 0.376→1.715 s，23 件时 3.875 s；关闭其它件后 0.321 s）。无参数关闭除当前显示零件外的所有零件；有未保存改动的零件进 `skipped`，`force: true` 才强关。实测：修改过的 P1 被跳过，`force: true` 才被关闭。
+- **齿轮分段截面 RDP 去点**：新增 `gear_geom.simplify_open`（Ramer-Douglas-Peucker，保留端点，去掉的点到弦距离 ≤ tol），`gear_nx._multi_section` 在创建过点样条前对每段执行（`_PIECE_TOL = 0.01` mm）。蜗杆轮廓 248→116 点；同一会话 A/B：蜗杆 4.584/5.180 → 2.507/2.890 s（≈1.8×），体积 12666.3546→12666.3451（−0.00007%）、bbox 差 <1e-6 mm；P1 直齿 A/B 无显著变化（0.525/0.686 vs 0.582/0.643）。12 件整批（同为新会话，后段带会话累积）：117.0→93.4 s。
+- 整批前后记录：`work\\nx\\验证记录\\阶段73-性能优化\\out\\bench_summary_clean.json`（前）/ `bench_summary_opt2.json`（后）；体积变化：外直/斜/人字 +0.005%，锥齿 +0.0001~0.0006%，内齿/齿条/蜗轮 0，蜗杆 −0.00007%。单测新增 `simplify_open` 3 项，全部通过。验证记录 `work\\nx\\验证记录\\阶段73-性能优化\\性能优化验证记录.md`。
+
+### 修复 · 蜗轮齿槽内未切小凸包（尖刺）（2026-12-28 深夜 3）
+
+- 根因：展成蜗轮端面附近的齿槽（z=0 截面，b=18）右肩有 0.9° 宽的未切小凸包（r 从 31.4 升到 33.1 再落到 32.2）——滚刀在该处扫掠覆盖不足的真实残余，n_phi 240→480 不变，非离散误差。
+- worm_wheel_envelope_section 增加 **despike**（细网格 r(θ) 上迭代 12 轮）：若某点 r < rmax−0.25 且比两侧 ±0.8° 内谷底都高 >0.35 → 下沉到谷底值；单调齿侧与齿顶（r≥rmax−0.25）不动。每截面附加耗时 <0.1 s。
+- 实测：z=0 截面凸包消除（11.0~12.0° 处 r≈31.4 平槽，随后 12.3° 起单调升至 34）；重建 类别验证\C4_worm_wheel_z30_m2_q10.prt：16.9 s、体积 54813.6、bbox 68.07×68.08×18、STL rmax 34.083；STL z=0.9 截面齿槽内凸包计数 **0**（0.1° 扫描）。蜗杆 C3 不变（上轮已修）。
+
+
+### 修复 · 蜗杆齿顶波/过冲与蜗轮角点尖刺（2026-12-28 深夜 2）
+
+- **蜗杆改 multi 分段截面**（仅 4 个尖角 → 齿侧/齿顶/齿根 4 段光滑样条，段端在角点，无振铃），弹性截面数改 ceil(turns*10)+1（m2 q10 L40 → **65 截面**，原 40）；展成蜗轮保持 fit（ByPoles）且尖角倒圆 R 加大到 0.42（_CORNER_R*1.4）。
+- 实测（类别验证）：**C3 蜗杆 5.1 s（原 41–47 s）、体积 12666.4、bbox 24.07×24.07×40（原 24.15）、STL 最大半径 12.045（原 12.075/12.288，超径点 0 个 >12.05）**；C4 蜗轮 fit 15.1 s、体积 54815.7、bbox 68.08×68.07×18（角点倒圆加大后同前）。其它件不变（默认渐开线族仍 multi）。
+- 代价：无额外耗时（蜗杆反而快 8×）。
+
+
+### 修复 · 齿轮表面锯齿状波纹（样条过冲/振铃）（2026-12-28）
+
+- **原因**：截面样条直接对稀疏且不等距的采样点（齿侧 8 点、齿顶 2 点、根弧 3 点；展成截面 r(θ) 每 0.25° 一点）做周期三次样条插值，节点疏密不均 + 角点导致振铃过冲；放样截面数偏少（锥齿轮 5、蜗轮 13）加剧 z 向偏差。
+- **修复**：`gear_geom.resample_closed` / `polygon_perimeter`（闭合轮廓等弧长重采样）；`gear_nx._profile_section(n_res=…)` 在样条前重采样（默认间距 0.15 mm，n 400–4000 点）；默认放样截面数：斜齿/内斜齿/人字齿 9、锥齿轮 9（弧齿/零度弧齿 11）、蜗轮展成 17、蜗杆 52；蜗杆截面由折线改为重采样样条（修掉折线棱面）；`polyline`/齿条仍用精确折线不重采样。
+- **验证**（STEP 导出真实样条曲线逐点评估 P1）：最大偏差 0.105→0.021 mm、rms 0.019→0.0031、波纹 max 0.071→0.018；bbox 44.14→44.00（齿顶过冲消除）；P1 体积 24711.8→24691.2。锥齿轮 bbox 55.17→55.00、体积 10561.3（解析 10562）。C4 展成蜗轮截面偏差 rms 0.021→0.015、max 0.124→0.073；体积 61781.6→61758.4、bbox 68.34×68.46×20。全部 16 件已用新方法重建（P1–P8、B1–B4、C1–C4；P7 齿条与参数无关保持原折线精确件）。单测新增等弧长重采样 5 项。
+- **追加（尖刺/表面不平整与效率）**：`round_corners`（尖角按 R0.3 圆角，消除样条在尖角处的过冲细刺）；放样截面轴向**余弦分布 `_sec_u`**（两端加密，消除 NX 放样端部 v 向过冲：C3 最大半径 12.29→12.08、C4 34.33→34.05）；展成截面 r(θ) 4× 细网格 + 0.18° 角向高斯平滑；蜗杆截面默认采样加密（flank32/tip64/root120）；**展成蜗轮限制 faceWidth ≤ 0.75·d_a1**（超限报错：端面出现半齿/细尖刺；C4 以 b=18 重建，体积 54815.3、bbox 68.09×68.06×18）；效率：重采样间距默认 0.25 mm、放样截面 斜齿/内斜齿/人字齿 9、锥齿 7/9、展成 13、蜗杆 6/turn → C4 246→75 s、C3 48→41 s（C3 体积 12549.7、bbox 24.15×24.15×40）。
+- **两种光滑化路线（A/B 实测，2026-12-28 深夜）**：① **最小二乘极点 ByPoles 样条**（gear_geom.fit_closed_bspline + gear_nx._spline_closed_poles，_FIT=True 默认）：轮廓按等弧长 0.4 mm 拟合成少量极点（P1 620 极点 vs 过点样条 2473 控制点）、周期三次 B 样条，无插值振铃；P1 0.9–2 s、C4 展成 15.4 s（干净会话）、控制点/STEP 体积小；P1 拟合误差 max 0.075（角点被圆化）、rms 0.010；C4 rmax 34.09。② **分段截面 method:"multi"**（_multi_section，默认用于渐开线/锥齿家族，method:"auto" 自动选择）：按尖角把轮廓拆成多段（直线/圆弧/每段齿侧样条）拼成闭合截面；P1 0.4–2 s、P3 4–8 s、P5 3.6 s、B1 20 s；bbox 精确（P1 44.00、P2 84.00、P8 46.00、B 55.00）；P1 STEP max 误差 0.022；复杂轮廓（展成蜗轮）较慢 41.7 s 且端部过冲大（68.25）。**取舍**：渐开线类默认 multi（快、精确）；蜗杆/展成蜗轮默认 fit（15 s 级）；全部 16 件按此重建完（P1 24692.7、P2 99792.6、P3 33092.4、P4 60665.4、P5 56170.4、P6 48935.6、P7 8807.2、P8 27170.5、B1-4 10561.9–10562.2、C1 34975.3、C2 46009.9、C3 12548.9、C4 54815.6）。
+
+### 新增 · 无 GC 工具箱的渐开线齿轮 `nx_gear`（2026-12-28）
+
+- **`nx_gear` 工具**：不依赖 NX GC 工具箱（不调用 `GCToolsFeatureCollection` / `CylinderGearBuilder`）的渐开线圆柱齿轮 / 直廓齿条生成，纯 NXOpen 几何：
+  - `kind=rack`：直廓齿条（直线齿侧、压力角、齿顶/齿根平顶、底板 `baseThickness`）；`gear_geom.rack_profile` / `rack_dims` / `rack_area_analytic`；折线截面强制（样条在长直边过冲）；m2 z16 α20 B20 base2 → L=100.531、H=6.5、体积 8807.19 mm³（= 解析面积 440.360 × 20）；单测含齿条 11 项。
+  - `kind=bevel_straight` / `bevel_helical`：相交轴锥齿轮（非 GC，Tredgold 近似：当量齿数 z_v=round(z/cosδ)、大端 d=m·z、R=r/sinδ、b=ΦR·R、齿顶 Ø=d+2ha·cosδ、齿根 Ø=d−2hf·cosδ），沿轴线用等比缩小模数的平面截面放样 `m(z)=m·z/z_big`，斜齿按 `ψ=tanβ·b/r_mid` 逐截面扭转；参数 `coneAngle`、`faceFactor`。实测 m2.5 z20 δ45 Φ0.3：体积 10570.2（解析 10562，+0.08%）、bbox 55.17×55.17×7.5；斜齿 β20 右扭转 10.41°。共同 `nx_gear` 非 GC 生成 8 平行轴 + 2 锥齿轮 + 2 交错轴斜齿轮（轴交角 Σ=β1+β2=30°）；验证记录 `E:\GRAPH\nx_work\gears_20261228\类别验证\齿轮分类验证记录.md`。单测含锥齿轮 8 项。
+  - `kind=bevel_spiral` / `bevel_zerol`：弧齿/零度弧齿锥齿轮（非 GC 近似）——圆弧齿线（半径 ρ=R−b/2，中点锥距）逐截面转角：`β(s)=hand·(β_m+(s−s_m)/ρ)`、`φ=∫tanβ/(s·sinδ)ds`；`helixAngle` 为齿宽中点螺旋角 β_m（弧齿必填，零度弧齿=0，中段弯曲 1.14°、两端净扭角≈0）。m2.5 z20 δ45 Φ0.3：β_m=35° 右旋小端扭转 20.10°，体积 10570.2，bbox 55.17×55.17×7.5。
+  - `kind=worm`：ZA 阿基米德蜗杆（非 GC，交错轴）——横截面单齿瓣（轴向齿厚 `t(ρ)=πm/2+2(r−ρ)tanα` → 横截面半角 `π·t/p`），沿轴 `θ(z)=2πz/lead` 扭转放样（`lead=z1·πm`，`q`=直径系数，`teeth`=头数 z1，`faceWidth`=长度）。**齿顶弧宽 ±48° 采 24 等分 + 强制折线截面**（最初 3 点样条在齿顶中间凹成 V 形，已修：80 点/截面、齿顶 ≥20 采样）。m2 z1=1 q10 L40：导程 6.283、导程角 5.711°、齿顶 Ø24、齿根 Ø15、体积 12637.9 mm³（解析截面 317.01×40=12680，−0.34%）、bbox 24.09×24.09×40（52 截面放样）。
+  - `kind=worm_wheel`：配套蜗轮（非 GC，交错轴 90°）——**滚刀展成包络（默认 `envelope:true`）**：滚刀 = ZA 蜗杆齿顶加间隙（`r_a_hob=r+(ha+c)m=12.5`, `r_f_hob=7.5`），蜗杆转 φ / 蜗轮转 ψ=φ·z1/z2；固定平面 Z=z 内滚刀截面由螺旋面解析（`α=π−asin(d/ρ)`, `X=(α−ψ_profile−φ)/k`, `Y=a+ρcosα`）平移 `−φ/k` 后绕轮轴转 `−ψ`；毛坯为喉部圆环面齿顶（中面 Ø64、两端 Ø68），截面沿每条射线求径向最外材料半径（未切=r_tip(z)，被切则二分 `[r_f2, r_tip]`，移除区沿射线单调）；一个啮合周期（φ 0..2π）只切一个齿距（12°），按 30 齿旋转对称复制 → 1440 点/截面、13 截面样条放样（`worm_wheel_envelope_section`，纯 Python）。实测 m2 z2=30 q10 z1=1 b=20：**体积 61781.6 mm³**、bbox 68.33×68.37×20；中面齿根 27.5、齿顶 Ø64、节圆齿厚 3.142=πm/2（共轭 ✓）、截面积 2814 mm²；端面 z=0 滚刀只能够到 32.54（浅槽，b=20>0.75·d_a1=18 时边缘齿不全）；齿顶扭转 ≈+3.9°（右旋 ✓）；φ 收敛：n_phi 240 vs 360 差 <0.004 mm；纯 Python 梯形积分 61817.1 vs NX 61781.6（−0.06%）；STL 切片 vs 截面 rms 0.02–0.05 mm。`envelope:false` 保留旧近似（involute 冠 + 环面喉部 `clamp_radius`，`r_throat=r1−ha=8.0`，体积 57698.0）。历史：初版按 r_a1+c·m=12.5 整圆柱切把中间整排齿切到齿根；第 2 版改圆柱（轴=蜗杆轴）；第 3 版按图纸改为环面喉部削每个齿顶；第 4 版改为滚刀展成包络。预览 `C4_worm_wheel_envelope.png` / `C4_worm_wheel_slices.png`。
+  - `gear_geom.py`（纯数学）：渐开线齿廓（渐开线齿侧 + 齿顶/齿根圆弧），支持外齿轮/内齿轮、变位系数 x、法向模数与螺旋角（端面参数 m_t = m_n/cosβ、α_t = atan(tanα_n/cosβ)、扭转率 tanβ/r）。
+  - `gear_nx.py`（NXOpen）：闭合周期样条（或折线回退）→ 拉伸（外直齿）、旋转截面放样（外斜齿/内斜齿，θ(z)=z·tanβ/r）、两段反向斜齿放样布尔合并（人字齿）、外圆柱减齿槽体（内齿）。
+  - `kind`：`external_spur` / `external_helical` / `internal_spur` / `internal_helical` / `herringbone`；参数 `module`、`teeth`、`pressureAngle`、`helixAngle`、`faceWidth`、`handedness`、`twist`、`addendumFactor`、`clearance`、`profileShift`、`rootFillet`（默认 true）、`outerDiameter`、`nSide`/`nTip`/`nRoot`、`sections`、`method`=auto/spline/polyline。
+  - 实测（NX 2512）：m2 z20 直齿、m2 z20 β15 斜齿、m2 z40 内直齿（外径 100）、m2 z24 β20 人字齿、内斜齿、x=+0.5 变位折线齿均成功；**形状级对比**（GC 01_spur_gear 截面逐点 r(θ)，相位对齐）：齿侧/齿顶偏差 ≤0.006 mm、齿根区最大 0.135 mm、均方根 0.021 mm；`polyline` 齿廓面积×齿宽与 GC 体积差 ≤0.2%（直齿 -0.013%、斜齿 -0.13%、内齿 -0.06%、人字齿 -0.11%）；样条面体积差 <0.1%、齿顶圆约 +0.14 mm。
+  - 修正：`gear_lib.py` 式 `phi(ρ)` 对外齿轮写反（齿顶变宽）；标准式 `half + inv(α_t) − inv(α_ρ)`（内齿轮为 `half + inv(α_ρ) − inv(α_t)`）。齿根默认三次 Bezier 过渡（r_t = rb + 0.35·m_t 至根圆 0.922·π/z 处，切线连续、无自交），按 GC 特征齿根圆角拟合；`rootFillet:false` 退回径向直连。
+  - 限制：锥齿轮、齿条、啮合、蜗杆/弧齿锥齿轮不在范围（仍需 GC 特征或旧版 DLL）；齿根过渡为 Bezier 拟合（非真实摆线/滚刀展成），齿根区残差 ≤0.135 mm。
+  - 单测 `tests/test_gear_geom.py`（29 项）。
+
 ## [1.2.101] - 2026-12-26
 
 ### 新增 · gb-drawing-kit 作为出图引擎

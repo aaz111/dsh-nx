@@ -64,6 +64,18 @@ def fix_text(value):
 
 
 def main():
+    # Single-instance guard: two resident workers on the same bridge root would both
+    # pick every req/*.json file (each request is answered twice and the slower answer
+    # is ignored, doubling the work and slowing a session down); the OS byte-range lock
+    # is released automatically when the process that owns it exits.
+    import msvcrt
+    lock_file = open(os.path.join(ROOT, "worker.lock"), "a+")
+    try:
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        log("another worker already serves this bridge root (pid %s), exiting" % os.getpid())
+        return
+
     import NXOpen
     import NXOpen.Drawings
     import NXOpen.Annotations
@@ -3895,6 +3907,20 @@ def main():
         builder.Limits.EndExtend.Value.SetFormula(expr_text(angle))
         feature = builder.CommitFeature()
         return feature_out(part, feature, {"angle": angle, "axis": list(axis)})
+
+    def cmd_gear(args):
+        """Involute cylindrical gear built from plain NXOpen geometry — no GC Toolkit.
+
+        gear_geom.py computes the involute tooth profile; gear_nx.py turns it into
+        a closed studio spline (or polyline), extrudes it (spur), lofts through
+        rotated sections (helical / herringbone) and booleans (internal gear).
+        """
+        part = display_part()
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import gear_nx
+        return gear_nx.build_gear(part, s, NXOpen, NX, args)
 
     def placement_face(body, at):
         """Pick the flat face a native hole should sit on: planar, and nearest the given height."""
@@ -7851,15 +7877,20 @@ def main():
                 best = value
         return best
 
-    def pair_overlap_volume(first, second):
-        """Volume the two components share, or None when it cannot be decided.
+    def pair_interference_state(first, second):
+        """UF_MODL_check_interference between two components: 1 = interference, 2 = none,
+        3 = touching (coincident faces), None when the check cannot run.
 
-        A mating face gives a minimum distance of exactly 0, which is indistinguishable from
-        a real interference in a distance table — a 351-pair check reported every pair at
-        0 mm and told the caller nothing. Overlap is decided by the shared volume instead:
-        copies of two bodies are intersected in the active part and the result measured, so
-        the assembly itself is never touched.
-        """
+        Replaces the old shared-volume probe, which called occurrence.Copy() — the objects
+        FindOccurrence returns are NXOpen.Body and have no Copy, so it always returned None
+        and every zero-distance pair was labelled "touching", hiding real overlaps (found on
+        the sugarcane-harvester assembly: 4 overlapping pairs reported as touching).
+        NX's own kernel check decides on the B-rep solids directly and does not touch them."""
+        try:
+            import NXOpen.UF as _UFM
+            check = _UFM.UFSession.GetUFSession().Modeling.CheckInterference
+        except Exception:
+            return None
         try:
             own = [first.FindOccurrence(body) for body in list(fully_loaded(first).Bodies)]
             other = [second.FindOccurrence(body) for body in list(fully_loaded(second).Bodies)]
@@ -7869,48 +7900,23 @@ def main():
         other = [item for item in other if item is not None]
         if not own or not other:
             return None
-        host = display_part()
-        best = None
+        other_tags = [item.Tag for item in other]
+        state = None
         for occurrence in own:
-            for tool_occurrence in other:
-                target = None
-                tool = None
-                try:
-                    target = occurrence.Copy()
-                    tool = tool_occurrence.Copy()
-                except Exception:
-                    for body in (target, tool):
-                        try:
-                            if body is not None:
-                                body.Delete()
-                        except Exception:
-                            pass
-                    continue
-                try:
-                    builder = host.Features.CreateBooleanBuilder(NX.Features.BooleanFeature.Null)
-                    builder.Operation = NX.Features.FeatureBooleanType.Intersect
-                    builder.Target = target
-                    builder.Tool = tool
-                    builder.Commit()
-                    props = s.Measurement.GetBodyProperties([target], 0.999, False)
-                    shared = float(props[0][1])
-                    if best is None or shared > best:
-                        best = shared
-                except Exception:
-                    pass
-                finally:
-                    for body in (tool, target):
-                        try:
-                            if body is not None:
-                                body.Delete()
-                        except Exception:
-                            pass
-                if best is not None and best > 1.0:
-                    return round(best, 3)
-        return round(best, 3) if best is not None else None
+            try:
+                status = list(check(occurrence.Tag, len(other_tags), other_tags))
+            except Exception:
+                continue
+            if 1 in status:
+                return 1
+            if 3 in status:
+                state = 3
+            elif state is None:
+                state = 2
+        return state
 
     def cmd_assembly_clearance(args):
-        """Gap matrix over component pairs: NX has no interference API, so distances are measured."""
+        """Gap matrix over component pairs: distances plus UF_MODL_check_interference."""
         part, assembly, _ = assembly_parts()
         children = component_pool(assembly)
         if len(children) < 2:
@@ -7937,17 +7943,12 @@ def main():
                         continue
                     row["distance"] = round(value, 5)
                     # Distance 0 is ambiguous: a mating face and a real overlap both give it.
-                    # Ask the shared volume, so "touching" and "interfering" stop printing the
-                    # same number.
-                    if abs(value) < 1e-6:
-                        shared = pair_overlap_volume(first, second)
-                        if shared is None:
-                            row["relation"] = "touching"
-                        elif shared > 1.0:
-                            row["relation"] = "interference"
-                            row["overlapVolume"] = shared
-                        else:
-                            row["relation"] = "touching"
+                    # UF_MODL_check_interference decides: 1 overlap, 3 touching, 2 clear.
+                    state = pair_interference_state(first, second)
+                    if state == 1:
+                        row["relation"] = "interference"
+                    elif state == 3 or abs(value) < 1e-6:
+                        row["relation"] = "touching"
                     else:
                         row["relation"] = "clearance"
                 pairs.append(row)
@@ -9774,6 +9775,42 @@ def main():
         write_json(READY, {"ok": True, "stopping": True})
         return {"bye": True}
 
+    def cmd_close(args):
+        """Close loaded parts (a session that keeps every finished part in memory slows
+        down every later feature commit).  Without `part` every part except the active
+        displayed one is closed; with a path or leaf name that part is closed.  A part
+        with unsaved changes is kept (listed in `skipped`) unless `force` is true."""
+        target = str(args.get("part") or "").strip()
+        force = bool(args.get("force"))
+        shown = s.Parts.Display
+        closed, skipped, errors = [], [], []
+        wanted = os.path.normcase(os.path.abspath(target)) if target else ""
+        for p in list(s.Parts):
+            leaf = fix_text(getattr(p, "Leaf", "") or "")
+            try:
+                full = fix_text(getattr(p, "FullPath", "") or "")
+            except Exception:
+                full = ""
+            if target:
+                if leaf != target and os.path.normcase(os.path.abspath(full)) != wanted:
+                    continue
+            elif p is shown:
+                continue
+            try:
+                if not force and p.IsModified:
+                    skipped.append(leaf)
+                    continue
+                p.Close(NX.BasePartCloseWholeTree.FalseValue,
+                        NX.BasePartCloseModified.CloseModified, None)
+                closed.append(leaf)
+            except Exception as error:
+                errors.append("%s: %s" % (leaf, error))
+        shown = s.Parts.Display
+        state["part"] = shown
+        return {"closed": closed, "skipped": skipped, "errors": errors,
+                "display": fix_text(shown.Leaf) if shown is not None else None,
+                "remaining": [fix_text(x.Leaf) for x in list(s.Parts)]}
+
     handlers = {
         "status": cmd_status,
         "open": cmd_open,
@@ -9799,6 +9836,7 @@ def main():
         "chamfer": cmd_chamfer,
         "extrude": cmd_extrude,
         "revolve": cmd_revolve,
+        "gear": cmd_gear,
         "hole": cmd_hole,
         "thread": cmd_thread,
         "curve": cmd_curve,
@@ -9851,6 +9889,7 @@ def main():
         "motion_solve": cmd_motion_solve,
         "motion_frames": cmd_motion_frames,
         "motion_report": cmd_motion_report,
+        "close": cmd_close,
         "quit": cmd_quit,
     }
 
