@@ -1,4 +1,5 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 const POINT = {
   type: 'array',
@@ -155,14 +156,32 @@ function featureLines(value) {
  * background NX session on demand (about 25 s the first time) and then talks JSON.
  */
 export function createNxTools(bridge) {
-  const call = (command, args, timeoutMs) => bridge.request(command, args, { timeoutMs });
+  // The session argument of a tool call is carried through its asynchronous run with
+  // AsyncLocalStorage: every `call(...)` in the tool bodies routes to that worker session
+  // without threading `session` through hundreds of callbacks.
+  const sessionStore = new AsyncLocalStorage();
+  const currentSession = () => sessionStore.getStore() ?? 0;
+  const call = (command, args, timeoutMs) => bridge.request(command, args, {
+    timeoutMs,
+    session: currentSession(),
+  });
+
+  const SESSION_PARAM = {
+    type: 'integer',
+    description:
+      'NX worker session 0–15 (default 0). Each session is one independent NX process with its own ' +
+      'work part and open parts; different sessions run in parallel (up to 16), calls on the same ' +
+      'session queue. Pass the same session to every tool of one task.',
+  };
 
   const make = ({ name, description, parameters = {}, timeoutMs = 300_000, run, render }) => defineTool({
     name,
     description,
-    parameters,
+    parameters: { ...parameters, session: SESSION_PARAM },
     timeoutMs,
-    isConcurrencySafe: () => false,
+    // Parallel-safe: the per-session bridge queue serialises calls that target the same NX
+    // process, different sessions are separate processes.
+    isConcurrencySafe: () => true,
     // The bridge answers with command-specific JSON, so each tool renders that
     // answer into the text the model reads and reports it as a string value.
     output: {
@@ -170,10 +189,13 @@ export function createNxTools(bridge) {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args = {}) {
-      await bridge.ensure();
-      const value = await run(args);
-      const parts = (render ?? ((_args, result) => text(pretty(result))))(args, value);
-      return parts.map((part) => part.text).join('\n');
+      const session = bridge.normalizeSession(args.session);
+      await bridge.ensure(session);
+      return sessionStore.run(session, async () => {
+        const value = await run(args);
+        const parts = (render ?? ((_args, result) => text(pretty(result))))(args, value);
+        return parts.map((part) => part.text).join('\n');
+      });
     },
   });
 
@@ -187,15 +209,17 @@ export function createNxTools(bridge) {
       'the parts open in it and the commands it serves. Call this first in an NX task.',
     timeoutMs: 180_000,
     run: async () => {
-      const state = bridge.status();
+      const session = currentSession();
+      const state = bridge.status(session);
       if (!state.running) {
         return {
+          session,
           bridge: state,
           nx: null,
           note: 'no NX session is running; the first modelling call starts one and takes about 25 s',
         };
       }
-      return { bridge: state, nx: await call('status', {}, 120_000) };
+      return { session, bridge: state, nx: await call('status', {}, 120_000) };
     },
     render: (_args, value) => text(
       value.bridge?.running
@@ -204,6 +228,7 @@ export function createNxTools(bridge) {
       value.nx ? `NX ${value.nx.fullRelease ?? value.nx.release}  batch=${value.nx.isBatch}  uptime ${value.nx.uptimeSeconds}s` : '',
       value.nx?.displayParts?.length ? `open parts: ${value.nx.displayParts.map((p) => p.leaf ?? p).join(', ')}` : '',
       value.nx?.hasPart ? 'a part is on the bridge side' : '',
+      `worker session ${value.session ?? 0}${bridge.maxSessions > 1 ? ` (0–${bridge.maxSessions - 1}; default 0)` : ''}`,
       `NX home ${value.bridge?.nxHome ?? ''}`,
     ),
   }));
@@ -211,24 +236,47 @@ export function createNxTools(bridge) {
   tools.push(make({
     name: 'nx_session',
     description:
-      'Manage the background NX session: action "status" reports it, "stop" shuts it down ' +
-      '(the next tool call starts a fresh one), "restart" stops and immediately starts again.',
+      'Manage the background NX worker sessions (up to 16 independent NX processes, each with its own ' +
+      'work part and open parts). action "status" reports the session selected by the session argument ' +
+      '(default 0), "list" reports every session slot, "stop" shuts that session down (the next call ' +
+      'on it starts a fresh one), "stopall" shuts every session down, "restart" stops and immediately ' +
+      'starts the selected session again. Pass the same session argument on the other nx_* tools to ' +
+      'work in that session.',
     parameters: {
-      action: { type: 'string', required: true, description: 'status | stop | restart' },
+      action: { type: 'string', required: true, description: 'status | list | stop | restart | stopall' },
     },
     timeoutMs: 400_000,
     run: async (args) => {
       const action = String(args.action ?? 'status').toLowerCase();
+      const session = currentSession();
+      if (action === 'list') {
+        return { action, maxSessions: bridge.maxSessions, sessions: bridge.sessions() };
+      }
+      if (action === 'stopall') {
+        await bridge.stop('nx_session stopall');
+        return { action, maxSessions: bridge.maxSessions, sessions: bridge.sessions() };
+      }
       if (action === 'stop') {
-        await bridge.stop('nx_session stop');
-        return { action, bridge: bridge.status() };
+        await bridge.stop('nx_session stop', session);
+        return { action, session, bridge: bridge.status(session) };
       }
       if (action === 'restart') {
-        await bridge.restart();
-        return { action, bridge: bridge.status(), nx: await call('status', {}, 120_000) };
+        await bridge.restart(session);
+        return { action, session, bridge: bridge.status(session), nx: await call('status', {}, 120_000) };
       }
-      return { action: 'status', bridge: bridge.status() };
+      return { action: 'status', session, bridge: bridge.status(session) };
     },
+    render: (_args, value) => (
+      value.sessions
+        ? text(
+          `${value.maxSessions} session(s) max; ${value.sessions.filter((s) => s.running).length} running`,
+          ...value.sessions.map((s) => `  session ${s.session}${s.running ? `  pid ${s.pid}  ${s.release ?? ''}` : '  idle'}`),
+        )
+        : text(
+          `session ${value.session ?? 0}: ${value.bridge?.running ? `running (pid ${value.bridge.pid ?? '?'}) at ${value.bridge.root}` : `idle at ${value.bridge?.root ?? ''}`}`,
+          value.nx ? `NX ${value.nx.fullRelease ?? value.nx.release}  batch=${value.nx.isBatch}  uptime ${value.nx.uptimeSeconds}s` : '',
+        )
+    ),
   }));
 
   // ---------------------------------------------------------------- documents

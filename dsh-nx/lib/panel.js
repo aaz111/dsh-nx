@@ -293,7 +293,25 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
     async handler(req, res) {
       const url = new URL(req.url ?? '/dsh-nx/state', 'http://localhost')
       const probe = url.searchParams.get('probe') === '1'
-      const status = bridge.status()
+      let session = 0
+      try {
+        session = typeof bridge.normalizeSession === 'function'
+          ? bridge.normalizeSession(url.searchParams.get('session') ?? 0)
+          : 0
+      } catch (error) {
+        send(res, 400, { ok: false, error: String(error?.message ?? error) })
+        return
+      }
+      const status = bridge.status(session)
+      const sessions = typeof bridge.sessions === 'function'
+        ? bridge.sessions().map((item) => ({
+          session: item.session,
+          running: item.running === true,
+          pid: item.pid ?? null,
+          release: item.release ?? null,
+          root: item.root ?? null,
+        }))
+        : [{ session: 0, running: status.running === true, pid: status.pid ?? null, release: status.release ?? null, root: status.root ?? null }]
       let kitEngine
       try {
         kitEngine = await detectKit()
@@ -301,6 +319,9 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
         kitEngine = { installed: false, scripts: null, python: null, reason: String(error?.message ?? error) }
       }
       const payload = {
+        session,
+        maxSessions: bridge.maxSessions ?? 1,
+        sessions,
         bridge: {
           running: status.running === true,
           pid: status.pid ?? null,
@@ -318,7 +339,7 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
       }
       if (probe && status.running) {
         try {
-          const live = await bridge.request('status', {}, { timeoutMs: 30000 })
+          const live = await bridge.request('status', {}, { timeoutMs: 30000, session })
           payload.probe = {
             release: live.release ?? null,
             fullRelease: live.fullRelease ?? null,
@@ -350,6 +371,13 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
         return
       }
       const command = String(body.command ?? '')
+      let session = 0
+      try {
+        session = typeof bridge.normalizeSession === 'function' ? bridge.normalizeSession(body.session ?? 0) : 0
+      } catch (error) {
+        send(res, 400, { ok: false, error: String(error?.message ?? error) })
+        return
+      }
       if (!PANEL_COMMANDS.has(command)) {
         send(res, 400, { ok: false, error: `command "${command}" is not available from the panel` })
         return
@@ -362,7 +390,7 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
       const requestedTimeout = Number(body.timeoutMs) > 0 ? Number(body.timeoutMs) : fallbackTimeout
       const timeoutMs = Math.min(Math.max(requestedTimeout, 15000), 1800000)
       const started = Date.now()
-      const record = { command, at: started, ok: false, ms: 0, summary: '', file: null }
+      const record = { command, at: started, ok: false, ms: 0, summary: '', file: null, session }
 
       // The panel's "打开零件" field names the part every button works on. Without this the
       // action silently hit whatever NX happened to display, which is how a PDF ended up
@@ -380,7 +408,7 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
           return
         }
         try {
-          await bridge.request('open', { path: resolved }, { timeoutMs: 180000 })
+          await bridge.request('open', { path: resolved }, { timeoutMs: 180000, session })
           if (requested.path === resolved || requested.path === targetPart) delete requested.path
         } catch (error) {
           const message = `cannot open ${resolved}: ${String(error?.message ?? error)}`
@@ -393,13 +421,13 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
       }
       let args
       try {
-        args = await withDefaults(bridge, outputDir, command, requested, { leaf: leafFromPath })
+        args = await withDefaults(bridge, outputDir, command, requested, { leaf: leafFromPath, session })
       } catch (error) {
         send(res, 200, { ok: false, error: String(error?.message ?? error) })
         return
       }
       try {
-        const result = await bridge.request(command, args, { timeoutMs })
+        const result = await bridge.request(command, args, { timeoutMs, session })
         record.ok = true
         record.ms = Date.now() - started
         record.summary = summarise(command, result)
@@ -520,9 +548,24 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
         send(res, 405, { ok: false, error: 'POST required' })
         return
       }
+      let body = {}
       try {
-        await bridge.stop('closed from the NX panel')
-        send(res, 200, { ok: true })
+        body = await readBody(req)
+      } catch {
+        body = {}
+      }
+      let session
+      if (body && body.session !== undefined && body.session !== null && body.session !== '') {
+        try {
+          session = typeof bridge.normalizeSession === 'function' ? bridge.normalizeSession(body.session) : 0
+        } catch (error) {
+          send(res, 400, { ok: false, error: String(error?.message ?? error) })
+          return
+        }
+      }
+      try {
+        await bridge.stop('closed from the NX panel', session)
+        send(res, 200, { ok: true, session: session ?? null })
       } catch (error) {
         send(res, 200, { ok: false, error: String(error?.message ?? error) })
       }
@@ -564,12 +607,19 @@ export function registerPanelRoutes({ webServer, bridge, outputDir }) {
         send(res, 400, { ok: false, error: 'path required' })
         return
       }
+      let session = 0
+      try {
+        session = typeof bridge.normalizeSession === 'function' ? bridge.normalizeSession(body.session ?? 0) : 0
+      } catch (error) {
+        send(res, 400, { ok: false, error: String(error?.message ?? error) })
+        return
+      }
       // 预览改成实时渲染了：这里只让 NX 把这个文件变成当前工作部件，
       // 面板随后的 iframe 指向 /dsh-nx/live3d/，直接显示它的实时网格。
       try {
         const sourcePath = await resolveRequested(requested)
-        await bridge.request('open', { path: sourcePath }, { timeoutMs: 180000 })
-        send(res, 200, { ok: true, path: sourcePath })
+        await bridge.request('open', { path: sourcePath }, { timeoutMs: 180000, session })
+        send(res, 200, { ok: true, path: sourcePath, session })
       } catch (error) {
         send(res, 200, { ok: false, error: String(error?.message ?? error) })
       }
@@ -661,7 +711,7 @@ async function withDefaults(bridge, outputDir, command, args, options) {
   let leaf = options && options.leaf ? options.leaf : ''
   if (!leaf) {
     try {
-      const info = await bridge.request('info', {}, { timeoutMs: 60000 })
+      const info = await bridge.request('info', {}, { timeoutMs: 60000, session: options && options.session !== undefined ? options.session : 0 })
       if (info && typeof info.leaf === 'string' && info.leaf) {
         leaf = info.leaf.replace(/[\\/:*?"<>|]/g, '_')
       }

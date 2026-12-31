@@ -640,17 +640,19 @@ refreshTools();
 // ---- 数据 ----
 const elQual = document.getElementById('qual'), elFlat = document.getElementById('flat');
 let seq = -1, ms = 0;
+/* Which NX worker session this page shows (set by the panel when it opens the preview). */
+const SESSION_Q = (() => { try { const v = new URLSearchParams(location.search).get('session'); return v ? v : '0'; } catch(e){ return '0'; } })();
 
 async function pushQuality(){
   try{
-    await fetch('/dsh-nx/live3d/quality', { method:'POST', headers:{'content-type':'application/json'},
+    await fetch('/dsh-nx/live3d/quality?session=' + SESSION_Q, { method:'POST', headers:{'content-type':'application/json'},
       body: JSON.stringify({ tol: Number(elQual.value), flat: elFlat.checked }) });
   } catch(e){}
 }
 
 async function pull(){
   try{
-    const r = await fetch('/dsh-nx/live3d/mesh?seq=' + seq, { cache:'no-store' });
+    const r = await fetch('/dsh-nx/live3d/mesh?seq=' + seq + '&session=' + SESSION_Q, { cache:'no-store' });
     if(!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json();
     if(j.error) throw new Error(j.error);
@@ -671,7 +673,7 @@ async function pull(){
 
 elQual.onchange = pushQuality;
 elFlat.onchange = pushQuality;
-fetch('/dsh-nx/live3d/quality').then(r=>r.json()).then(j=>{
+fetch('/dsh-nx/live3d/quality?session=' + SESSION_Q).then(r=>r.json()).then(j=>{
   if(j && typeof j.tol === 'number'){
     const opt = [...elQual.options].find(o => Math.abs(Number(o.value) - j.tol) < 1e-6);
     if(opt) elQual.value = opt.value;

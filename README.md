@@ -2,7 +2,7 @@
 
 **Siemens NX 插件 · DeepSeek Harness 侧栏工作台**
 
-**当前版本：1.3.6** · npm 包名 `@aaz111/dsh-nx`
+**当前版本：1.4.2** · npm 包名 `@aaz111/dsh-nx`
 
 ![npm](https://img.shields.io/npm/v/@aaz111/dsh-nx.svg)
 [![dsh.so install · dsh 0.2.1-rc.5](https://cdn.dsh.so/badge/install/dsh-nx-3@0.2.1-rc.5.svg)](https://www.dsh.so/artifact/dsh-nx-3/?ref=badge-install)
@@ -10,7 +10,6 @@
 在后台 NX 会话中完成三维建模、工程图纸、格式导出、装配管理与有限元分析，全部通过工具调用或侧栏面板驱动，无需手动操作 NX 图形界面。
 甚至可以用许愿式的要求建模，但是ai生成不保证完全准确，生成结果需人工复核。
 
-**插件只是辅助效率工具，而不是自动化工具。为什么不做成自动化？因为返回码正确不代表产物符合要求，设计和制图最终仍需人工审查**
 
 ---
 
@@ -91,7 +90,7 @@ pnpm add file:<解压目录>/dsh-nx
 > npm 上的 `dsh-nx` 是另一个作者的包，与本项目无关。GitHub 仓库仍是
 > [github.com/aaz111/dsh-nx](https://github.com/aaz111/dsh-nx)。
 
-**DSH 版本支持**：`engines.dsh` 为 `>=0.1.0-rc.7`；`@deepseek-ai/dsh-tools` 的 peer 覆盖 0.0.x / 0.1.x / 0.2.x，并单列 `>=0.2.2-rc.1 <0.3.0-0` 一档以容纳 0.2.2-rc.* 这类预发布。DSH 判定插件兼容性时**优先看 `engines.dsh`，有它时 peer 不参与**；插件市场卡片会把两条取交集，因此 `dsh-tools` peer 的上界决定卡片是否标红。若卡片仍显示红色但 `engines.dsh` 已满足，可直接从 GitHub 安装，或用 `dsh plugin allow-version @aaz111/dsh-nx@1.3.6 <运行时版本>` 放行该精确版本对。
+**DSH 版本支持**：`engines.dsh` 为 `>=0.1.0-rc.7`；`@deepseek-ai/dsh-tools` 的 peer 覆盖 0.0.x / 0.1.x / 0.2.x，并单列 `>=0.2.2-rc.1 <0.3.0-0` 一档以容纳 0.2.2-rc.* 这类预发布。DSH 判定插件兼容性时**优先看 `engines.dsh`，有它时 peer 不参与**；插件市场卡片会把两条取交集，因此 `dsh-tools` peer 的上界决定卡片是否标红。若卡片仍显示红色但 `engines.dsh` 已满足，可直接从 GitHub 安装，或用 `dsh plugin allow-version @aaz111/dsh-nx@1.4.2 <运行时版本>` 放行该精确版本对。
 
 **前提**：本地已安装 Siemens NX。安装路径由 `nxHome` 配置项或 `UGII_BASE_DIR` 环境变量指定；两者都不给时自动探测：先校验 `UGII_BASE_DIR` 确实是 NX 根，再扫常见 Siemens 目录及其两层子目录，最后扫所有存在盘符根（A:–Z:）的一层子目录，取第一个带 `NXBIN\run_journal.exe` 的目录。FE 工具额外需要 `simulation` / `nastran` 许可证。
 
@@ -135,6 +134,10 @@ nx_python          # 执行 NXOpen Python 代码
 ```
 
 > **性能提示**：NX 会话里每个仍是加载状态的零件都会让之后的特征创建变慢（实测连续建 12 件后 P1 直齿从 0.38 s 慢到 1.7 s，清理后回落 0.32 s）。一批零件做完后用 `nx_close`（无参数关闭除当前显示件外的所有零件；有未保存改动的跳过，`force=true` 才强制关）清理；会话卡住或状态累积过多时 `nx_session action=restart` 最彻底。同一 bridge 根目录只允许一个 NX worker（`worker.lock` 独占锁），重启不会留下并行响应请求的旧进程。
+
+> **多 worker 会话（并发上限 16）**：所有 `nx_*` 工具都可带 `session` 参数（0–15，默认 0）。每个 session 是一个独立的 NX 进程（自己的当前零件与已加载零件；独立 bridge 目录 `~/.dsh-nx/bridge-s<N>`、独立输出子目录 `session-<N>`）；不同 session 并行执行（工具并发安全已放开；同一 session 内仍排队），最多 16 个并发。`nx_session action=list` 看全部、`nx_session action=stop session=N` 关一个、`action=stopall` 全关；不带 `session` 时一律是 0 号会话（与旧行为一致）。
+
+面板侧边栏的「会话」块同样按会话列出：每次最多显示 3 行（其余滚动），每行带独立的「实时预览」「关闭」按钮，点一行切换当前会话；面板里的打开零件、出图与其它按钮都作用于当前会话。
 
 ### 2.3 侧栏面板
 
@@ -390,6 +393,7 @@ nx_gear kind=worm_wheel module=2 teeth=30 starts=1 q=10 faceWidth=20 envelope=fa
 
 | 版本 | 日期 | 主要内容 |
 |---|---|---|
+| 1.4.2 | 2027-01-01 | 多 worker 会话（NxPool，session 0–15，并发上限 16）：所有 nx_* 工具带 session 参数、不同会话并行、nx_session action=list/stopall；侧边栏 NX 工作台多会话——会话列表最多 3 行+滚动、每会话独立实时预览/关闭；共 2 项新增 |
 | 1.3.6 | 2026-12-29 | 新增无 GC 工具箱齿轮建模 nx_gear（渐开线/斜齿/内齿/人字齿/齿条/锥齿/蜗杆/展成蜗轮 12 类）；新增 nx_close 会话零件清理；性能优化（NX worker 单实例锁、齿轮截面 RDP 去点、UF 样条创建，12 件整批 117.0→26.0 s）；修复装配间隙检查的干涉判定（改用 UF_MODL_check_interference，甘蔗收割机装配查出 2 对干涉）；共 6 项新增/修复 |
 | 1.2.101 | 2026-12-26 | 新增 gb-drawing-kit 出图引擎（规则驱动的视图/剖视/局部放大/标注/审图）；阶段 37~72 制图规则与修复（螺纹简化画法、半剖/局部剖、装配图与球标、补全标注、孔组明细表、A4H 小图幅、阀体内螺纹区间与剖面环修复等），共 101 项新增/修复 |
 | 1.1.4 | 2026-12-07 | 图纸安全、明细表与保存证据，11 项实机验证修复 |

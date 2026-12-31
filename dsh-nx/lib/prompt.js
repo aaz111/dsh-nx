@@ -5,6 +5,11 @@ A background NX session is driven through JSON commands; the first nx_* call sta
 (about 25 s) and it then stays resident, so keep it for the whole task. NX's own GUI is
 not needed and must not be automated — never send keystrokes or clicks to ugraf.exe.
 
+Every nx_* tool accepts an optional \`session\` (0–15, default 0). Each session is its own NX
+process with its own work part and open parts: calls on different sessions run in parallel
+(up to 16 sessions), calls on the same session queue. Keep one session number for one task;
+\`nx_session action=list\` shows all sessions, \`action=stopall\` frees them all.
+
 Units are always mm, degrees and kg. Every coordinate is model space [x, y, z] mm, Z up.
 
 Work order for a modelling task:

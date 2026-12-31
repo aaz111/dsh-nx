@@ -2,6 +2,23 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，版本号遵循语义化版本。
 
+## [1.4.2] - 2027-01-01
+
+### 新增 · 侧边栏 NX 工作台多会话适配（2027-01-01）
+
+- 「会话」块改为可滚动的会话列表（每行 40px，最多同时露出 3 行，其余纵向滚动；运行中的排前）：每行状态点 + 会话号 + pid/空闲，并自带「实时预览」「关闭」按钮；点一行切换“当前会话”，面板的状态查询、打开零件与全部按钮操作都带该 session。
+- 「实时预览」按钮从标题栏移入每个会话行；预览页 `/dsh-nx/live3d/?session=N`、`/dsh-nx/live3d/mesh?session=N`、`/live3d/quality?session=N` 按会话取各自 work part 的网格（preview.js 每 session 独立 state/输出文件，preview.html 把 session 带进请求）。
+- 面板路由 /dsh-nx/state、/action、/open、/session/stop 都接受 session（0–15，越界 400）；state 返回 session、maxSessions、sessions[] 与所选会话的 bridge/probe。
+- 新增 tests/test-panel-sessions.mjs（13 项断言：state 按 session、probe 带 session、action/open 带 session、stop 按 session、越界 400）；test-client-id/load/schema 全过；页面实测截图：会话 0 运行中、1/2 空闲，三行露出+滚动条，每行有实时预览/关闭。
+
+### 新增 · 多 worker 会话（并发上限 16）
+
+- `lib/bridge.js` 新增 `NxPool`：session 0 = 原来的 `~/.dsh-nx/bridge`（输出 `~/.dsh-nx/out`），session i≥1 用 `<root>-s<i>` 与 `<out>/session-<i>`；每个 session 一个独立 `NxBridge`/NX 进程，各自 work part 与已加载零件；`normalizeSession` 硬校验 0–15（越界报错）；`stop()` 不带 session 时停全部。
+- `lib/index.js` 改用 `NxPool`（`maxSessions` 配置项，默认 16）。
+- `lib/tools.js`：所有 nx_* 工具自动加可选 `session` 参数；`AsyncLocalStorage` 把 session 透传给 `call(...)`；`isConcurrencySafe` 放开为 true（不同 session 可并行，同一 session 由 bridge 队列串行）；`nx_session` 新增 `action=list` / `stopall`，`status`/`stop`/`restart` 按 session 生效；`nx_status` 渲染带 session。
+- `lib/prompt.js` 与 README 加多 worker 会话说明。
+- 依据：16 线程（8 核）机上实测 2 session 同时建蜗轮 9.5 s（单 session 8.8 s）；48 session 全成功但吞吐回落（0.46/s），16–40 吞吐平台 ~0.65–0.71/s；故并发上限取 16。
+
 ## [1.3.6] - 2026-12-29
 
 ### 修复 · 装配间隙检查的干涉判定（2026-12-29）

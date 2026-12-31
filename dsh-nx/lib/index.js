@@ -11,7 +11,7 @@
  */
 import os from 'node:os';
 import path from 'node:path';
-import { NxBridge } from './bridge.js';
+import { NxPool } from './bridge.js';
 import { createNxTools } from './tools.js';
 import { GUIDE } from './prompt.js';
 import { registerPanelRoutes } from './panel.js';
@@ -27,11 +27,12 @@ export const inject = ['tools'];
 
 export function apply(ctx, config = {}) {
     const outputDir = resolveOutputDir(config);
-    const bridge = new NxBridge({
+    const bridge = new NxPool({
         root: config.root,
         nxHome: config.nxHome,
         worker: config.worker,
         outputDir,
+        maxSessions: config.maxSessions ?? 16,
         startTimeoutMs: config.startTimeoutMs ?? 300_000,
         requestTimeoutMs: config.requestTimeoutMs ?? 240_000,
     });

@@ -363,7 +363,110 @@ function isAlive(pid) {
         return true;
     }
     catch {
-        return false;
+    return false;
+    }
+}
+
+/**
+ * Pool of independent NX worker sessions.
+ *
+ * Session 0 is the original single bridge (`root`, `outputDir`); session i >= 1 runs its own
+ * NX process with `<root>-s<i>` as its bridge directory and `<outputDir>/session-<i>` as its
+ * default output folder. Every session has its own work part and loaded parts; requests to
+ * different sessions run in parallel, requests to one session queue like before. The pool is
+ * hard-capped at 16 sessions (the measured ceiling for a 16-thread machine).
+ */
+export class NxPool {
+    constructor(config = {}) {
+        this.maxSessions = Math.max(1, Math.min(16, Number.parseInt(config.maxSessions ?? 16, 10) || 16));
+        this.baseRoot = config.root ?? path.join(os.homedir(), '.dsh-nx', 'bridge');
+        this.outputDir = config.outputDir ?? path.join(os.homedir(), '.dsh-nx', 'out');
+        this.config = config;
+        this.bridges = new Map();
+    }
+
+    /** Turn a session argument into 0..maxSessions-1 (default 0), refuse anything else. */
+    normalizeSession(session) {
+        const n = session === undefined || session === null || session === '' ? 0 : Number(session);
+        if (!Number.isInteger(n) || n < 0 || n >= this.maxSessions) {
+            throw new Error(`NX session must be an integer 0..${this.maxSessions - 1}`
+                + ` (got ${String(session)}); the pool allows at most ${this.maxSessions} concurrent sessions`);
+        }
+        return n;
+    }
+
+    bridgeFor(session = 0) {
+        const n = this.normalizeSession(session);
+        let bridge = this.bridges.get(n);
+        if (bridge === undefined) {
+            bridge = new NxBridge({
+                ...this.config,
+                root: n === 0 ? this.baseRoot : `${this.baseRoot}-s${n}`,
+                outputDir: n === 0 ? this.outputDir : path.join(this.outputDir, `session-${n}`),
+            });
+            this.bridges.set(n, bridge);
+        }
+        return bridge;
+    }
+
+    get root() {
+        return this.baseRoot;
+    }
+
+    async ensure(session = 0) {
+        return this.bridgeFor(session).ensure();
+    }
+
+    request(cmd, args = {}, options = {}) {
+        return this.bridgeFor(options.session).request(cmd, args, options);
+    }
+
+    status(session = 0) {
+        return this.bridgeFor(session).status();
+    }
+
+    /** Stop one session (session given) or every live session (session undefined). */
+    async stop(reason = 'requested', session) {
+        if (session !== undefined && session !== null) {
+            return this.bridgeFor(session).stop(reason);
+        }
+        const results = [];
+        for (const [n, bridge] of this.bridges) {
+            try {
+                await bridge.stop(reason);
+                results.push({ session: n, stopped: true });
+            }
+            catch (error) {
+                results.push({ session: n, stopped: false, error: String(error?.message ?? error) });
+            }
+        }
+        return results;
+    }
+
+    async restart(session = 0) {
+        return this.bridgeFor(session).restart();
+    }
+
+    /** Status of every session slot (cheap: reads each session's ready.json). */
+    sessions() {
+        const list = [];
+        for (let n = 0; n < this.maxSessions; n += 1) {
+            try {
+                const bridge = this.bridgeFor(n);
+                const state = bridge.status();
+                list.push({
+                    session: n,
+                    running: state.running === true,
+                    pid: state.pid ?? null,
+                    release: state.release ?? null,
+                    root: state.root,
+                });
+            }
+            catch (error) {
+                list.push({ session: n, running: false, pid: null, error: String(error?.message ?? error) });
+            }
+        }
+        return list;
     }
 }
 

@@ -732,16 +732,17 @@ window.__ModuleLoader__.load({
 
         /** 实时预览：直接嵌 WebGL 页面（lib/preview.html），整页归它自己，不需要外层滚动。 */
         function LiveFrame(props) {
+            const session = props && Number.isInteger(props.session) ? props.session : 0;
             const [url, setUrl] = React.useState((props && props.url) || '');
             React.useEffect(() => {
                 if (url) return undefined;
                 let alive = true;
                 fetch(api('/dsh-nx/live3d/base'), { cache: 'no-store' })
                     .then((r) => r.json())
-                    .then((j) => { if (alive && j && j.origin) setUrl(j.origin + '/dsh-nx/live3d/'); })
+                    .then((j) => { if (alive && j && j.origin) setUrl(j.origin + '/dsh-nx/live3d/?session=' + session); })
                     .catch(() => {});
                 return () => { alive = false; };
-            }, [url]);
+            }, [url, session]);
             if (!url) {
                 return h('div', { style: { padding: '18px 16px', fontSize: 12.5, opacity: 0.7, lineHeight: 1.6 } },
                     '实时预览地址还没拿到。确认 NX 会话在跑，并且 /dsh-nx/live3d/base 返回了 origin。');
@@ -816,6 +817,8 @@ window.__ModuleLoader__.load({
 
         function NxPanel() {
             const [state, setState] = React.useState(null);
+            /** Which NX worker session this panel shows / sends actions to (0–15). */
+            const [activeSession, setActiveSession] = React.useState(0);
             const [busy, setBusy] = React.useState('');
             const [failure, setFailure] = React.useState(null);
             const [log, setLog] = React.useState([]);
@@ -851,7 +854,7 @@ window.__ModuleLoader__.load({
 
             const refresh = React.useCallback(async (probe) => {
                 try {
-                    const response = await fetch(api('/dsh-nx/state' + (probe ? '?probe=1' : '')), { cache: 'no-store' });
+                    const response = await fetch(api('/dsh-nx/state?session=' + activeSession + (probe ? '&probe=1' : '')), { cache: 'no-store' });
                     const body = await response.json();
                     setState(body);
                     setFailure(null);
@@ -859,7 +862,7 @@ window.__ModuleLoader__.load({
                 catch (error) {
                     setFailure(String(error && error.message ? error.message : error));
                 }
-            }, []);
+            }, [activeSession]);
 
             React.useEffect(() => {
                 void refresh(false);
@@ -879,6 +882,7 @@ window.__ModuleLoader__.load({
                             command,
                             args: args || {},
                             path: partPath.trim(),
+                            session: activeSession,
                             timeoutMs: Number(timeoutMs) > 0 ? Number(timeoutMs) : 0,
                         }),
                     });
@@ -907,7 +911,7 @@ window.__ModuleLoader__.load({
                     setBusy('');
                     setBusySince(0);
                 }
-            }, [refresh, partPath]);
+            }, [refresh, partPath, activeSession]);
 
             /**
              * Button arguments plus the live options: the sheet size the user picked and, for the
@@ -932,13 +936,17 @@ window.__ModuleLoader__.load({
                 return base;
             }, [partSheetSize, asmSheetSize, asmIso, bomLang, bomColumns, engine]);
 
-            /** 关闭当前 NX 后台会话（下次操作会重新启动，约 25 秒） */
-            const stopSession = React.useCallback(async () => {
+            /** 关闭某个 NX 后台会话（下次操作会重新启动，约 25 秒） */
+            const stopSession = React.useCallback(async (session) => {
                 setFailure(null);
                 setBusy('stop-session');
                 setBusySince(Date.now());
                 try {
-                    const response = await fetch(api('/dsh-nx/session/stop'), { method: 'POST' });
+                    const response = await fetch(api('/dsh-nx/session/stop'), {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ session: Number.isInteger(session) ? session : 0 }),
+                    });
                     const body = await response.json();
                     if (!body || body.ok !== true) setFailure(String(body && body.error ? body.error : '关闭 NX 会话失败'));
                 }
@@ -973,11 +981,11 @@ window.__ModuleLoader__.load({
                     const response = await fetch(api('/dsh-nx/open'), {
                         method: 'POST',
                         headers: { 'content-type': 'application/json' },
-                        body: JSON.stringify({ path: file.path }),
+                        body: JSON.stringify({ path: file.path, session: activeSession }),
                     });
                     const body = await response.json();
                     if (body && body.ok === true) {
-                        setPreview({ name: file.name, url: 'live', note: body.path || '' });
+                        setPreview({ name: file.name, url: 'live', session: activeSession, note: body.path || '' });
                         setPageView(true);
                     } else {
                         setPreview({ name: file.name, error: String(body && body.error ? body.error : '打开失败') });
@@ -986,6 +994,23 @@ window.__ModuleLoader__.load({
                 catch (error) {
                     setPreview({ name: file.name, error: String(error && error.message ? error.message : error) });
                 }
+            }, [activeSession]);
+
+            /** 打开某个 NX 会话的实时预览页（整页 iframe，带 session=N） */
+            const openLivePreview = React.useCallback(async (session) => {
+                let origin = '';
+                try {
+                    const res = await fetch(api('/dsh-nx/live3d/base'), { cache: 'no-store' });
+                    const j = await res.json();
+                    origin = (j && j.origin) ? String(j.origin) : '';
+                } catch { origin = ''; }
+                if (!origin) {
+                    setFailure('取不到实时预览地址：/dsh-nx/live3d/base 返回空（preview.js 未生效？）');
+                    return;
+                }
+                setFailure(null);
+                setPreview({ live: true, session, name: '实时预览 · 会话 ' + session });
+                setPageView(true);
             }, []);
 
             /**
@@ -1031,6 +1056,12 @@ window.__ModuleLoader__.load({
             const probe = state && state.probe ? state.probe : null;
             const parts = probe && Array.isArray(probe.displayParts) ? probe.displayParts : [];
             const running = Boolean(bridge && bridge.running);
+            const maxSessions = state && state.maxSessions ? state.maxSessions : 16;
+            const sessionList = (state && Array.isArray(state.sessions) && state.sessions.length
+                ? state.sessions
+                : [{ session: 0, running, pid: bridge ? bridge.pid : null, root: bridge ? bridge.root : null }])
+                .slice()
+                .sort((a, b) => (Number(b.running === true) - Number(a.running === true)) || (a.session - b.session));
             const artefacts = state && Array.isArray(state.artefacts) ? state.artefacts : [];
             const actionLog = state && Array.isArray(state.actions) ? state.actions : [];
 
@@ -1039,7 +1070,7 @@ window.__ModuleLoader__.load({
             /* Preview page: the viewer replaces the console inside the panel, so it never has to
                punch through the panel's own stacking context, and the wheel belongs to the model
                rather than to the conversation behind it. */
-            if (pageView && preview && preview.url) {
+            if (pageView && preview && (preview.url || preview.live)) {
                 return h('div', {
                     style: {
                         display: 'flex', flexDirection: 'column',
@@ -1065,11 +1096,12 @@ window.__ModuleLoader__.load({
                                 textOverflow: 'ellipsis', whiteSpace: 'nowrap',
                             },
                         }, preview.name),
-                        h('span', { style: { flex: '0 0 auto', fontSize: 11, opacity: 0.65, whiteSpace: 'nowrap' } }, '实时'),
+                        h('span', { style: { flex: '0 0 auto', fontSize: 11, opacity: 0.65, whiteSpace: 'nowrap' } },
+                            '会话 ' + (Number.isInteger(preview.session) ? preview.session : 0) + ' · 实时'),
                     ),
                     h('div', { style: { flex: '1 1 auto', minHeight: 0, padding: 6, display: 'flex' } },
                         h(ViewerBoundary, null,
-                            h(LiveFrame, null))),
+                            h(LiveFrame, { session: Number.isInteger(preview.session) ? preview.session : 0 }))),
                 );
             }
 
@@ -1107,27 +1139,10 @@ window.__ModuleLoader__.load({
                         dot(running ? 'ok' : 'off'),
                         h('span', { style: css.title }, 'NX 工作台'),
                         h('span', { style: Object.assign({}, css.dim, { fontSize: 11.5 }) },
-                            running
+                            '会话 ' + activeSession + ' · ' + (running
                                 ? (probe ? (probe.release ?? '') + (probe.isBatch ? ' · batch' : '') + (probe.uptimeSeconds ? ' · 在线 ' + Math.round(probe.uptimeSeconds) + ' s' : '') : '会话运行中')
-                                : '会话未启动（首个操作会启动，约 25 秒）'),
+                                : '会话未启动（首个操作会启动，约 25 秒）')),
                     ),
-                    h('button', {
-                        style: css.button,
-                        title: '在侧边栏打开实时预览（需先运行 nxstream\\live.py）',
-                        onClick: () => {
-                            const open = (url, note) => {
-                                setPreview({ live: true, name: '实时预览', url: url || '', note: note || null });
-                                // 有地址就直接整页打开；取不到地址时留在面板里显示 note。
-                                if (url) setPageView(true);
-                            };
-                            if (!openLivePreviewRef) { open('', 'openLivePreviewRef 未初始化：client.js 不是新版或 apply() 没跑到'); return; }
-                            openLivePreviewRef().then((url) => {
-                                open(url, url ? null : '取不到私有端口地址：/dsh-nx/live3d/base 返回空（preview.js 未生效？）');
-                            }).catch((error) => {
-                                open('', String((error && error.message) || error));
-                            });
-                        },
-                    }, '实时预览'),
                     h('button', {
                         style: busy ? css.buttonBusy : css.button,
                         onClick: () => { void refresh(true); },
@@ -1141,14 +1156,54 @@ window.__ModuleLoader__.load({
                 h('div', { style: css.card },
                     h('div', { style: Object.assign({}, css.row, { marginBottom: 6 }) },
                         h('span', { style: Object.assign({}, css.sectionTitle, { flex: 1, marginBottom: 0 }) }, '会话'),
-                        h('button', {
-                            style: (!running || busy) ? Object.assign({}, css.button, { opacity: 0.5 }) : css.button,
-                            title: '结束后台 NX 会话（下次操作会重新启动，约 25 秒）',
-                            disabled: !running || Boolean(busy),
-                            onClick: () => { void stopSession(); },
-                        }, '关闭 NX 会话'),
+                        h('span', { style: Object.assign({}, css.dim, { fontSize: 11 }) },
+                            '最多 ' + maxSessions + ' 个并行 · 点一行切换当前会话'),
                     ),
-                    h('div', { style: Object.assign({}, css.row, { gap: 16 }) },
+                    /* 会话列表：每行 40px、最多同时露出 3 行，其余纵向滚动；每行自带实时预览 / 关闭 */
+                    h('div', { style: { maxHeight: 132, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, paddingRight: 2 } },
+                        sessionList.map((s) => {
+                            const active = s.session === activeSession;
+                            const alive = s.running === true;
+                            return h('div', {
+                                key: String(s.session),
+                                title: '点击把本面板的操作切到会话 ' + s.session,
+                                onClick: () => { setActiveSession(s.session); },
+                                style: {
+                                    display: 'flex', alignItems: 'center', gap: 6,
+                                    height: 40, flex: '0 0 auto', boxSizing: 'border-box',
+                                    padding: '0 8px', borderRadius: 8, cursor: 'pointer',
+                                    border: active ? '1px solid rgba(86,157,255,0.75)' : HAIRLINE,
+                                    background: active ? 'rgba(86,157,255,0.10)' : 'transparent',
+                                    opacity: alive ? 1 : 0.72,
+                                },
+                            },
+                                dot(alive ? 'ok' : 'off'),
+                                h('span', { style: { fontWeight: 600, whiteSpace: 'nowrap' } }, '会话 ' + s.session),
+                                h('span', {
+                                    style: Object.assign({}, css.dim, {
+                                        flex: 1, minWidth: 0, fontSize: 11.5, whiteSpace: 'nowrap',
+                                        overflow: 'hidden', textOverflow: 'ellipsis',
+                                    }),
+                                }, alive ? 'pid ' + (s.pid ?? '—') : '空闲'),
+                                h('button', {
+                                    style: Object.assign({}, css.button, { padding: '3px 8px', fontSize: 12, whiteSpace: 'nowrap', flex: '0 0 auto' },
+                                        alive ? {} : { opacity: 0.45, cursor: 'default' }),
+                                    title: alive ? '打开这个会话的实时预览' : '该会话未启动，先对它做一次操作会自动启动',
+                                    disabled: !alive,
+                                    onClick: (event) => { event.stopPropagation(); void openLivePreview(s.session); },
+                                }, '实时预览'),
+                                h('button', {
+                                    style: Object.assign({}, css.button, { padding: '3px 8px', fontSize: 12, whiteSpace: 'nowrap', flex: '0 0 auto' },
+                                        (alive && !busy) ? {} : { opacity: 0.45, cursor: 'default' }),
+                                    title: '结束这个 NX 会话（下次操作会重新启动，约 25 秒）',
+                                    disabled: !alive || Boolean(busy),
+                                    onClick: (event) => { event.stopPropagation(); void stopSession(s.session); },
+                                }, '关闭'),
+                            );
+                        }),
+                    ),
+                    h('div', { style: Object.assign({}, css.row, { gap: 16, marginTop: 8 }) },
+                        h('span', { style: css.dim }, '当前会话 ' + activeSession),
                         h('span', null, '进程 ', h('b', { style: css.mono }, bridge && bridge.pid ? String(bridge.pid) : '—')),
                         h('span', null, 'NX ', h('span', { style: css.mono }, shortPath(bridge && bridge.nxHome))),
                         h('span', null, '命令 ', h('b', { style: css.mono }, String(bridge && bridge.commands ? bridge.commands : 0))),

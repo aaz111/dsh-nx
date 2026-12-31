@@ -114,41 +114,62 @@ function parsePushOut(out) {
  * @returns {() => void} disposer
  */
 export function registerPreviewRoutes({ webServer, bridge }) {
-    const state = {
-        // 0 = reuse whatever NX already facet-ted (an assembly comes back as ~94k triangles,
-        // 26 MB). Forcing a tolerance re-facets every body and only makes the buffer bigger.
-        tol: 0,
-        flat: false,
-        seq: 0,
-        key: null,
-        mesh: null,
-        ms: 0,
-        error: null,
-        busy: false,
-        lastProbeAt: 0,
-        lastSig: '',
-        simplified: false,
+    // One mesh cache per worker session: a preview opened for session N always shows that
+    // session's work part (the NX bridge is a pool of independent workers).
+    const states = new Map()
+    const stateFor = (session) => {
+        let s = states.get(session)
+        if (!s) {
+            s = {
+                // 0 = reuse whatever NX already facet-ted (an assembly comes back as ~94k triangles,
+                // 26 MB). Forcing a tolerance re-facets every body and only makes the buffer bigger.
+                tol: 0,
+                flat: false,
+                seq: 0,
+                key: null,
+                mesh: null,
+                ms: 0,
+                error: null,
+                busy: false,
+                lastProbeAt: 0,
+                lastSig: '',
+                simplified: false,
+            }
+            states.set(session, s)
+        }
+        return s
     }
-
-    const outFile = join(tmpdir(), 'dsh-nx-preview.json')
+    /** Session from the request query string; null for an invalid one. */
+    const sessionFromUrl = (req) => {
+        try {
+            const raw = new URL(req.url ?? '/', 'http://localhost').searchParams.get('session')
+            if (raw === null || raw === '') return 0
+            return typeof bridge.normalizeSession === 'function' ? bridge.normalizeSession(raw) : 0
+        }
+        catch {
+            return null
+        }
+    }
+    const outFileFor = (session) => join(tmpdir(), session === 0 ? 'dsh-nx-preview.json' : `dsh-nx-preview-s${session}.json`)
     let privateOrigin = ''
 
-    async function probe() {
-        const r = await bridge.request('exec', { code: PROBE_PY }, { timeoutMs: 60000 })
+    async function probe(session) {
+        const r = await bridge.request('exec', { code: PROBE_PY }, { timeoutMs: 60000, session })
         const line = (r?.out ?? []).filter((s) => typeof s === 'string').pop() ?? '0|0'
         return line.split('|')[0] + '|' + line.split('|')[1]
     }
 
-    async function build(sig) {
+    async function build(session, sig) {
+        const state = stateFor(session)
         const tpl = await readFile(join(HERE, 'preview-push.py'), 'utf8')
         /* preview-push.py names each placeholder twice (once in the header comment),
            so these have to be global replacements. */
         const code = tpl
             .replace(/__TOL__/g, String(state.tol || 0))
             .replace(/__FLAT__/g, state.flat ? 'True' : 'False')
-            .replace(/__OUT__/g, outFile.replace(/\\/g, '/'))
+            .replace(/__OUT__/g, outFileFor(session).replace(/\\/g, '/'))
         const t0 = Date.now()
-        const r = await bridge.request('exec', { code }, { timeoutMs: 600000 })
+        const r = await bridge.request('exec', { code }, { timeoutMs: 600000, session })
         const info = parsePushOut(r?.out)
         if (!info) throw new Error('preview push produced no output: ' + JSON.stringify(r?.out ?? []).slice(0, 200))
         const raw = await readFile(info.path, 'utf8')
@@ -161,7 +182,7 @@ export function registerPreviewRoutes({ webServer, bridge }) {
             state.simplified = true
             state.tol = 0.5
             state.key = null
-            return build(sig)
+            return build(session, sig)
         }
         state.mesh = mesh
         state.ms = Date.now() - t0
@@ -171,7 +192,8 @@ export function registerPreviewRoutes({ webServer, bridge }) {
         return mesh
     }
 
-    async function meshFor() {
+    async function meshFor(session) {
+        const state = stateFor(session)
         if (state.busy) {
             for (let i = 0; i < 600 && state.busy; i += 1) {
                 await new Promise((r) => setTimeout(r, 100))
@@ -181,7 +203,7 @@ export function registerPreviewRoutes({ webServer, bridge }) {
         let sig = state.lastSig
         if (Date.now() - state.lastProbeAt > 700 || !sig) {
             try {
-                sig = await probe()
+                sig = await probe(session)
                 state.lastSig = sig
                 state.lastProbeAt = Date.now()
             }
@@ -194,7 +216,7 @@ export function registerPreviewRoutes({ webServer, bridge }) {
         if (state.key === key && state.mesh) return state.mesh
         state.busy = true
         try {
-            return await build(key)
+            return await build(session, key)
         }
         finally {
             state.busy = false
@@ -230,12 +252,15 @@ export function registerPreviewRoutes({ webServer, bridge }) {
            由 meshFor() 决定是否重建，再看 seq 有没有涨。
 
            "unchanged" 只对**已经拿着当前 seq** 的客户端成立。新打开的预览页报 seq=-1，
-           原来也会收到 unchanged，于是页面永远停在「等待 NX…」。 */
+            原来也会收到 unchanged，于是页面永远停在「等待 NX…」。 */
+        const session = sessionFromUrl(req)
+        if (session === null) return sendJson(res, 400, { error: 'bad session (0..15)' })
+        const state = stateFor(session)
         try {
             const url = new URL(req.url ?? '/', 'http://localhost')
             const clientSeq = Number(url.searchParams.get('seq') ?? '-1')
             const before = state.seq
-            const mesh = await meshFor()
+            const mesh = await meshFor(session)
             const hasMesh = Boolean(mesh && Array.isArray(mesh.vertices) && mesh.vertices.length)
             if (state.seq === before && clientSeq === state.seq && hasMesh) {
                 return sendJson(res, 200, { seq: state.seq, unchanged: true })
@@ -258,6 +283,9 @@ export function registerPreviewRoutes({ webServer, bridge }) {
     }
 
     async function onQuality(req, res) {
+        const session = sessionFromUrl(req)
+        if (session === null) return sendJson(res, 400, { error: 'bad session (0..15)' })
+        const state = stateFor(session)
         if ((req.method ?? 'GET').toUpperCase() === 'POST') {
             const body = await readBody(req)
             if (body && typeof body.tol === 'number' && body.tol >= 0) state.tol = body.tol
